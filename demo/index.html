@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>editor-vmhost demo</title>
+    <link rel="stylesheet" href="./demo.css" />
+  </head>
+  <body>
+    <header>
+      <strong>editor-vmhost demo</strong>
+      <button id="start">Start Linux</button>
+      <button id="suspend" disabled>Suspend</button>
+      <button id="stop" disabled>Stop</button>
+      <label>Preview port <input id="port" type="number" value="8000" min="1" max="65535" /></label>
+      <button id="show" disabled>Show preview</button>
+      <span id="status">not started</span>
+    </header>
+    <main>
+      <section id="files"><h2>Folder</h2><ul id="list"></ul><div id="said"></div></section>
+      <section id="terminal"></section>
+      <section id="preview"></section>
+    </main>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

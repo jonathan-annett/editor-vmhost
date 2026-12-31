@@ -89,7 +89,9 @@
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run",
     "build": "tsc -p tsconfig.build.json",
-    "surface": "node scripts/surface.mjs --write"
+    "surface": "node scripts/surface.mjs --write",
+    "demo": "node demo/server.mjs",
+    "check": "node demo/check.mjs"
   },
   "dependencies": {
     "@xterm/addon-fit": "0.11.0",
@@ -98,7 +100,9 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
+    "puppeteer-core": "^26.3.0",
     "typescript": "^7.0.2",
+    "vite": "^8.4.6",
     "vitest": "^5.1.2"
   }
 }
