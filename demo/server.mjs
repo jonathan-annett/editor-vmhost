@@ -4,7 +4,8 @@
 //
 //   http://localhost:<port>/demo/           the page ("the editor's origin")
 //   http://preview.localhost:<port>/vm/…    the preview's origin: its own files, and nothing else
-//   /linux/image/…, /linux/deb/…            the proxy, kept in a folder on disk in place of a bucket
+//   http://files.localhost:<port>/linux/…   the proxy, a site of its own that lists the editor's origin,
+//                                           kept in a folder on disk in place of a bucket
 //
 // With --policy strict (the default) every answer of the editor's origin carries
 // a strict Content-Security-Policy, as a careful editor would send: scripts and
@@ -28,6 +29,8 @@ export const PORT = Number(arg("--port", "4300"));
 const POLICY = arg("--policy", "strict");
 const EDITOR = `http://localhost:${PORT}`;
 const PREVIEW = `http://preview.localhost:${PORT}`;
+// The proxy is on another site than the editor, as it is for an editor with no server to put it on.
+const FILES = `http://files.localhost:${PORT}`;
 
 /** A careful editor's policy, before anything is added for Linux. */
 const STRICT = {
@@ -36,7 +39,7 @@ const STRICT = {
   "style-src": "'self' 'unsafe-inline'",
   "img-src": "'self' data: blob:",
   "font-src": "'self' data:",
-  "connect-src": "'self'",
+  "connect-src": `'self' ${FILES}`,
   "frame-src": PREVIEW,
   "worker-src": "'self'",
   "base-uri": "'none'",
@@ -111,6 +114,7 @@ export async function serve() {
     LINUX_PREVIEW_ORIGIN: PREVIEW,
     LINUX_PREVIEW_PARENTS: EDITOR,
     LINUX_CACHE: bucket,
+    LINUX_PROXY_ORIGINS: EDITOR,
     // The preview origin's own files are the package's static ones.
     ASSETS: { fetch: async (request) => {
       const name = new URL(request.url).pathname.replace(/^\/vm\//, "");
@@ -119,6 +123,8 @@ export async function serve() {
       return s ? new Response(Readable.toWeb(createReadStream(join(root, "static/vm", name)))) : new Response("Not found", { status: 404 });
     } },
   };
+  /** What the proxy's site was asked, for the check. */
+  const asked = [];
   const pending = new Set();
   const ctx = { waitUntil: (p) => { pending.add(p); void p.finally(() => pending.delete(p)); } };
 
@@ -135,7 +141,20 @@ export async function serve() {
       }
       if (path.startsWith("/vm/")) return await send(res, await (await worker("preview")).previewFiles(toRequest(req, EDITOR), env)); // refused here
       if (path === "/linux/preview.json") return await send(res, (await worker("preview")).previewConfig(toRequest(req, EDITOR), env));
-      if (path.startsWith("/linux/")) return await send(res, await (await worker("linux-proxy")).linuxProxy(toRequest(req, EDITOR), env, ctx));
+      if (host === "files.localhost") {
+        // The proxy's site serves the proxy and nothing else.
+        if (path.startsWith("/linux/image/") || path.startsWith("/linux/deb/")) {
+          const response = await (await worker("linux-proxy")).linuxProxy(toRequest(req, FILES), env, ctx);
+          asked.push({ method: req.method, path, origin: req.headers.origin ?? null, status: response.status });
+          return await send(res, response);
+        }
+        res.writeHead(404, { "content-type": "text/plain" });
+        return void res.end("Not found");
+      }
+      if (path === "/demo/config.json") {
+        res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+        return void res.end(JSON.stringify({ proxy: FILES }));
+      }
       if (POLICY === "strict") res.setHeader("Content-Security-Policy", header);
       res.setHeader("X-Content-Type-Options", "nosniff");
       vite.middlewares(req, res, () => {
@@ -149,7 +168,7 @@ export async function serve() {
     }
   });
   await new Promise((r) => server.listen(PORT, "127.0.0.1", r));
-  return { url: `${EDITOR}/demo/`, preview: PREVIEW, policy: POLICY === "strict" ? header : null, close: async () => { server.closeAllConnections?.(); await new Promise((r) => server.close(r)); await vite.close(); } };
+  return { url: `${EDITOR}/demo/`, preview: PREVIEW, files: FILES, editor: EDITOR, asked, policy: POLICY === "strict" ? header : null, close: async () => { server.closeAllConnections?.(); await new Promise((r) => server.close(r)); await vite.close(); } };
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

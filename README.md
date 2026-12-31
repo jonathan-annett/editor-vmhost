@@ -39,6 +39,11 @@ that may use it and the hosts it may reach; an editor is only given its address.
 - Names: the account in the machine, where a suspended machine is kept. **An editor's
   names must never change once it has users**: a machine's disk has the account it was
   first booted with.
+- The proxy for the Debian image and archive (`editor-vmhost/worker/linux-proxy`, a fetch
+  handler with somewhere to keep files): on the editor's own site, or, for an editor with
+  no server of its own, on any site that can run it. There its operator lists the editor's
+  origin (`LINUX_PROXY_ORIGINS`), and the editor gives the session that site's address
+  (`proxy`). The demo does it this way.
 - For the preview: a second origin, so that pages from the machine never run on the
   editor's own.
 - A page that allows what `src/page-needs.ts` lists (see "The surface").

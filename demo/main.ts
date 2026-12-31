@@ -108,6 +108,8 @@ async function start(): Promise<void> {
     suspended,
     agentNotes: notes,
     label: "demo: linux",
+    // The proxy is a site of its own here, as for an editor that has no server to put it on.
+    proxy: ((await (await fetch("/demo/config.json")).json()) as { proxy: string }).proxy,
     resume: true,
     relay: null,
     onChange: (change) => {

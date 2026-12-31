@@ -242,4 +242,66 @@ describe("linuxProxy", () => {
     await settled();
     expect(bucket.puts).toBe(0);
   });
+
+  describe("as a service of its own, for pages of other sites", () => {
+    const PAGE = "https://myeditor.example";
+    const from = (origin: string | null, path = IMAGE, init: RequestInit = {}, list: string | null = `https://another.example ${PAGE}`) =>
+      linuxProxy(
+        new Request(`https://files.example${path}`, { ...init, headers: { ...(origin ? { origin } : {}), ...(init.headers as Record<string, string> | undefined) } }),
+        list === null ? { LINUX_CACHE: bucket } : { LINUX_CACHE: bucket, LINUX_PROXY_ORIGINS: list },
+        ctx,
+      );
+
+    it("tells a listed page, and only a listed page, that it may read the answer", async () => {
+      bucket.objects.set(`image/${IMAGE.slice("/linux/image/".length)}`, DATA);
+      const listed = await from(PAGE, IMAGE, { headers: { range: "bytes=10-19" } });
+      expect(listed.status).toBe(206);
+      expect(await bytes(listed)).toEqual(part(10, 20));
+      expect(listed.headers.get("access-control-allow-origin")).toBe(PAGE);
+      expect(listed.headers.get("access-control-expose-headers")).toContain("content-range");
+      expect(listed.headers.get("access-control-expose-headers")).toContain("etag");
+      expect(listed.headers.get("vary")).toContain("Origin");
+
+      for (const other of ["https://elsewhere.example", "https://myeditor.example.evil.example", "http://myeditor.example", `${PAGE}/`, "null", null]) {
+        const r = await from(other);
+        expect(r.status, String(other)).toBe(200); // anyone may ask; only a listed page's script may read
+        expect(r.headers.get("access-control-allow-origin"), String(other)).toBeNull();
+        expect(r.headers.get("vary"), String(other)).toContain("Origin");
+        await r.body?.cancel();
+      }
+    });
+
+    it("never answers with a star, and reads what it refuses to a listed page too", async () => {
+      const refused = await from(PAGE, "/linux/deb/etc/passwd");
+      expect(refused.status).toBe(404);
+      expect(refused.headers.get("access-control-allow-origin")).toBe(PAGE);
+      for (const r of [refused, await from(PAGE), await from("https://elsewhere.example")]) {
+        expect(r.headers.get("access-control-allow-origin")).not.toBe("*");
+        expect(r.headers.has("access-control-allow-credentials")).toBe(false);
+        await r.body?.cancel();
+      }
+    });
+
+    it("answers the browser's question first for a listed page, with what it may send", async () => {
+      const ok = await from(PAGE, IMAGE, { method: "OPTIONS", headers: { "access-control-request-method": "GET", "access-control-request-headers": "range" } });
+      expect(ok.status).toBe(204);
+      expect(ok.headers.get("access-control-allow-origin")).toBe(PAGE);
+      expect(ok.headers.get("access-control-allow-methods")).toBe("GET, HEAD");
+      expect(ok.headers.get("access-control-allow-headers")).toContain("range");
+      expect(upstream).toEqual([]);
+      const no = await from("https://elsewhere.example", IMAGE, { method: "OPTIONS", headers: { "access-control-request-method": "GET" } });
+      expect(no.status).toBe(405);
+      expect(no.headers.get("access-control-allow-origin")).toBeNull();
+      expect((await from(PAGE, IMAGE, { method: "POST" })).status).toBe(405);
+    });
+
+    it("with no list is as it always was: no page elsewhere, and nothing said of origins", async () => {
+      bucket.objects.set(`image/${IMAGE.slice("/linux/image/".length)}`, DATA);
+      const r = await from(PAGE, IMAGE, {}, null);
+      expect(r.status).toBe(200);
+      expect(r.headers.get("access-control-allow-origin")).toBeNull();
+      expect(r.headers.get("vary")).toBeNull();
+      expect((await from(PAGE, IMAGE, { method: "OPTIONS", headers: { "access-control-request-method": "GET" } }, null)).status).toBe(405);
+    });
+  });
 });
