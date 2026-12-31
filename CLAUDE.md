@@ -82,9 +82,18 @@ They were learnt in the editor this came from. Do not weaken one without the own
 - `npm run surface`: writes the surface as the code has it into `SURFACE.json`, leaving
   the owner's approval as it was.
 - The kernel tests need Node 24.20 or later and are skipped below it.
+- `npm run check`: boots Linux in the demo page (`demo/`) in headless Chrome and uses it:
+  the folder, `vmhost`, the preview, suspend and resume, a stop and a second boot. The demo
+  is served by a plain server that calls the package's handlers itself (no Cloudflare
+  Worker), has its own small interface (no panel of the package's), and sends a strict
+  content policy with exactly the additions of `src/page-needs.ts`. It fails if the
+  browser refuses anything, so a change that needs more of the page is caught here. It
+  needs Chrome (`CHROME=/path`), and the network for the Debian image the first time
+  (kept in `.demo-cache/`).
+- `npm run demo`: the same page to try by hand, at the address it prints.
 
 ## Not here yet
 
-A demo page with headless checks (boot, preview, suspend, a strict content policy), the
-release script, the preview as parts for an editor with its own service worker, and the
-proxy as a service on another origin.
+The release script, the preview as parts for an editor with its own service worker, the
+proxy as a service on another origin, and in the demo's check: WebSockets in the preview,
+pictures of the preview, and working with no network.

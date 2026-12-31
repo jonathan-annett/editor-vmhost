@@ -1,0 +1,157 @@
+// Boots Linux in the demo page, in headless Chrome, and uses it as an editor would.
+//   node demo/check.mjs
+// It serves the demo itself (demo/server.mjs): no Cloudflare Worker, the package's
+// handlers called by a plain server, the editor's origin under a strict content
+// policy with exactly the additions of src/page-needs.ts. So it shows at every
+// release that the package works without a Worker, without a panel of its own,
+// and that it asks no more of the page than it says.
+//   CHROME=/path/to/chrome names the browser (default /usr/bin/google-chrome).
+import assert from "node:assert/strict";
+import puppeteer from "puppeteer-core";
+import { serve } from "./server.mjs";
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// A small server for the machine: one page, with a script that asks it for more.
+const SERVER = String.raw`use IO::Socket::INET; $|=1;
+my $s = IO::Socket::INET->new(LocalAddr=>'127.0.0.1', LocalPort=>8000, Listen=>8, ReuseAddr=>1) or die $!;
+print "listening\n";
+while (my $c = $s->accept) {
+  my $first = <$c>;
+  while (defined(my $l = <$c>)) { last if $l =~ /^\r?\n$/; }
+  my ($type, $out) = ('text/html', '<!doctype html><title>from linux</title><h1 id="h">served by Linux</h1><script src="/more.js"></script>');
+  ($type, $out) = ('text/javascript', 'fetch("/data").then(r => r.text()).then(t => { document.body.dataset.got = t; });') if $first =~ m{^GET /more\.js};
+  ($type, $out) = ('text/plain', 'data-42') if $first =~ m{^GET /data};
+  print $c "HTTP/1.1 200 OK\r\nContent-Type: $type\r\nContent-Length: " . length($out) . "\r\nConnection: close\r\n\r\n$out"; close $c;
+}
+`;
+
+let failed = false;
+let browser;
+let site;
+const step = async (name, fn) => {
+  await fn();
+  console.log(`ok  ${name}`);
+};
+try {
+  site = await serve();
+  browser = await puppeteer.launch({ executablePath: process.env.CHROME ?? "/usr/bin/google-chrome", headless: true, args: ["--no-sandbox"] });
+  const page = await browser.newPage();
+  await page.setViewport({ width: 1300, height: 800 });
+  const refused = [];
+  page.on("console", (m) => { if (/Content Security Policy/.test(m.text())) refused.push(m.text().replace(/\s+/g, " ").slice(0, 240)); });
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  await page.evaluateOnNewDocument(() => {
+    window.__refused = [];
+    document.addEventListener("securitypolicyviolation", (e) => window.__refused.push(`${e.effectiveDirective} refused ${e.blockedURI}`));
+  });
+  const guest = (line) => page.evaluate((l) => window.__demo.session().run(l), line);
+  const prompt = (timeout = 120_000) => page.waitForFunction(() => /\/work ⇒\s*$/.test(window.__demo.session()?.screen() ?? ""), { timeout });
+
+  await step("the page loads under a strict policy, and nothing of Linux with it", async () => {
+    const asked = [];
+    page.on("request", (r) => asked.push(r.url()));
+    await page.goto(site.url);
+    await page.waitForFunction(() => window.__demo);
+    await sleep(500);
+    assert.deepEqual(asked.filter((u) => /unkernel|xterm|\/linux\/session|\.wasm/.test(u)), [], "the kernel or the terminal was loaded with the page");
+    await page.evaluate(() => window.__demo.reset());
+    await page.evaluate(() => window.__demo.write("notes.txt", "in the folder\n"));
+    await page.evaluate((s) => window.__demo.write("srv.pl", s), SERVER);
+  });
+
+  await step("Linux boots with the folder mounted, as the user the page named", async () => {
+    await page.evaluate(() => window.__demo.start());
+    await prompt();
+    const r = await guest("uname -m; id -un; cat /work/notes.txt");
+    assert.equal(r.out, "aarch64\ndemo\nin the folder", r.err);
+    assert.match(await page.$eval("#status", (el) => el.textContent), /debian · booted in \d+ ms · user demo/);
+  });
+
+  await step("a file made in Linux is in the folder, and the names the folder layer writes are hidden from the page's list", async () => {
+    const r = await guest("echo made > /work/made.txt && chmod 600 /work/made.txt && ln -s made.txt /work/link && ls /work");
+    assert.match(r.out, /made\.txt/, r.err);
+    await page.evaluate(() => window.__demo.session().flush());
+    await page.waitForFunction(async () => (await window.__demo.list()).includes("made.txt"), { timeout: 10_000 });
+    assert.equal(await page.evaluate(() => window.__demo.read("made.txt")), "made\n");
+    assert.ok((await page.evaluate(() => window.__demo.changes())).some((c) => c.path === "/made.txt"), "the page was told of the change");
+    // The metadata file is really there (a mode and a link need it), and neither the page's list nor Linux shows it.
+    await page.waitForFunction(async () => (await window.__demo.rawNames()).includes(".unixmeta.json"), { timeout: 10_000 });
+    assert.equal((await page.evaluate(() => window.__demo.list())).includes(".unixmeta.json"), false);
+    assert.equal((await guest("ls -a /work | grep -c unixmeta")).out, "0");
+  });
+
+  await step("vmhost: a program in Linux asks the page for the things on the list, and for nothing else", async () => {
+    let r = await guest("vmhost status");
+    assert.match(r.out, /^folder: demo-folder$/m, r.err);
+    r = await guest('vmhost toast "<b>hello</b> from linux"');
+    assert.equal(r.code, 0, r.err);
+    assert.equal(await page.$eval("#said", (el) => el.innerHTML.includes("<b>")), false, "the text was shown as HTML");
+    assert.match(await page.$eval("#said", (el) => el.textContent), /Linux: <b>hello<\/b> from linux/);
+    assert.equal((await guest("vmhost open /work/made.txt")).code, 0);
+    r = await guest("vmhost open /etc/passwd");
+    assert.equal(r.code, 1, "a file outside the folder was opened");
+    r = await guest("vmhost look");
+    assert.equal(r.code, 1, "an action the page does not offer was answered");
+    r = await guest("vmhost eval 1+1");
+    assert.equal(r.code, 1);
+    assert.match(r.err, /there is no action/);
+    // The notes the page gave for an agent are where an agent looks, and are the page's.
+    assert.match((await guest("head -1 /etc/claude-code/CLAUDE.md")).out, /^# This machine$/);
+  });
+
+  await step("a server in Linux is shown in the preview, on another origin, by a plain server with no Worker", async () => {
+    await page.evaluate(() => window.__demo.session().type("clear; perl /work/srv.pl &\n"));
+    await page.waitForFunction(() => /listening$/m.test(window.__demo.session().screen()), { timeout: 20_000 });
+    assert.equal((await guest("vmhost preview 8000")).code, 0);
+    let frame;
+    for (let i = 0; i < 200 && !frame; i++) {
+      frame = page.frames().find((f) => f.url() === `${site.preview}/vm/8000/`);
+      if (!frame) await sleep(100);
+    }
+    assert.ok(frame, `no frame at /vm/8000/: ${page.frames().map((f) => f.url()).join(", ")}`);
+    await frame.waitForFunction(() => document.body?.dataset.got === "data-42", { timeout: 30_000 });
+    assert.equal(await frame.$eval("#h", (el) => el.textContent), "served by Linux");
+    // The page of the machine is not on the editor's origin, and cannot reach into it.
+    assert.notEqual(new URL(frame.url()).origin, new URL(site.url).origin);
+    assert.equal(await frame.evaluate(() => { try { return !!window.top.document; } catch { return false; } }), false, "the machine's page can reach the editor's");
+    await page.evaluate(() => window.__demo.session().type("kill %1; clear\n"));
+  });
+
+  await step("Linux is suspended and resumed, with its terminal and what it had", async () => {
+    await guest("echo before > ~/kept.txt");
+    await page.evaluate(() => window.__demo.suspend());
+    assert.equal(await page.$eval("#status", (el) => el.textContent), "suspended");
+    await page.evaluate(() => window.__demo.start());
+    await page.waitForFunction(() => window.__demo.session()?.resumed === true && /⇒\s*$/.test(window.__demo.session().screen()), { timeout: 90_000 });
+    assert.equal((await guest("cat ~/kept.txt /work/made.txt")).out, "before\nmade");
+  });
+
+  await step("it is stopped with its disk written out, and boots again with what was installed", async () => {
+    await guest("echo on-the-disk > ~/disk.txt");
+    await page.evaluate(() => window.__demo.stop());
+    await page.evaluate(() => window.__demo.start());
+    await prompt();
+    assert.equal(await page.evaluate(() => window.__demo.session().resumed), false);
+    assert.equal((await guest("cat ~/disk.txt")).out, "on-the-disk");
+    await page.evaluate(() => window.__demo.stop());
+  });
+
+  await step("the browser refused nothing: the page needs no more than src/page-needs.ts says", async () => {
+    // Not the package's: the demo's own development server (vite) puts a client in the page that tries
+    // a socket of its own for reloading, on another port. Everything else counts.
+    const devServers = (line) => /ws:\/\/localhost:\d+\/\?token=/.test(line);
+    const all = [...refused, ...(await page.evaluate(() => window.__refused))].filter((line) => !devServers(line));
+    assert.deepEqual(all, [], `refused under the policy "${site.policy}"`);
+    assert.deepEqual(errors, []);
+  });
+
+  console.log("all demo checks passed");
+} catch (err) {
+  failed = true;
+  console.error(err);
+} finally {
+  await browser?.close().catch(() => {});
+  await site?.close().catch(() => {});
+}
+process.exit(failed ? 1 : 0);

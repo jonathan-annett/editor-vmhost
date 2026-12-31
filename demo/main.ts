@@ -1,0 +1,176 @@
+// A page that is not an editor, to show what an editor has to do to have Linux,
+// and for the headless check to drive (window.__demo). It draws its own small
+// interface: the package gives it no panel. Its folder is one of the browser's
+// own storage, so that nothing has to be picked.
+import type { FolderChange } from "../src/fs/unix-folder";
+import { isHiddenName } from "../src/fs/hidden-names";
+import type { LinuxSession } from "../src/linux/session";
+import { suspendStore, type KeyValueStore } from "../src/linux/suspend";
+import { PreviewHost } from "../src/preview/host";
+import { VMHOST_PORT, type VmHostActions } from "../src/vmhost/protocol";
+import { serveVmHost } from "../src/vmhost/server";
+import notes from "../notes/neutral.md?raw";
+
+const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+const status = (text: string) => ($("status").textContent = text);
+
+// The editor's names. An editor never changes these once it has users.
+const USER = { name: "demo", uid: 1001 };
+const MOUNT = "/work";
+const FOLDER = "demo-folder";
+
+/** A key and value store that can hold a folder's handle: IndexedDB. */
+const store: KeyValueStore = (() => {
+  const db = new Promise<IDBDatabase>((resolve, reject) => {
+    const req = indexedDB.open("editor-vmhost-demo", 1);
+    req.onupgradeneeded = () => req.result.createObjectStore("kv");
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  const run = async <T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRequest<T>) =>
+    new Promise<T>((resolve, reject) => {
+      void db.then((d) => {
+        const req = fn(d.transaction("kv", mode).objectStore("kv"));
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      }, reject);
+    });
+  return {
+    get: <T>(key: string) => run("readonly", (s) => s.get(key) as IDBRequest<T | undefined>),
+    set: async (key, value) => void (await run("readwrite", (s) => s.put(value, key))),
+    del: async (key) => void (await run("readwrite", (s) => s.delete(key))),
+  };
+})();
+const suspended = suspendStore({ store, key: "suspended", dir: "demo-suspended" });
+
+let folder: FileSystemDirectoryHandle | null = null;
+let session: LinuxSession | null = null;
+let stopVmHost = () => {};
+let preview: PreviewHost | null = null;
+const changes: FolderChange[] = [];
+const said: string[] = [];
+
+async function openFolder(): Promise<FileSystemDirectoryHandle> {
+  folder ??= await (await navigator.storage.getDirectory()).getDirectoryHandle(FOLDER, { create: true });
+  return folder;
+}
+
+/** The folder's files, as an editor would list them: without the names the folder layer hides. */
+async function list(): Promise<string[]> {
+  const names: string[] = [];
+  for await (const name of (await openFolder()).keys()) if (!isHiddenName(name)) names.push(name);
+  names.sort();
+  $("list").replaceChildren(...names.map((n) => Object.assign(document.createElement("li"), { textContent: n })));
+  return names;
+}
+
+/** What a program in the machine may ask of this page: the package's fixed list, each as little as it can be. */
+const actions: Partial<VmHostActions> = {
+  open: async (path) => {
+    const name = path.startsWith(`${MOUNT}/`) ? path.slice(MOUNT.length + 1) : "";
+    if (!name || !(await list()).includes(name)) throw new Error("no such file in the folder");
+    said.push(`open ${name}`);
+    $("said").textContent = said.join("\n");
+    return [`opened ${name}`];
+  },
+  toast: async (text) => {
+    said.push(`Linux: ${text}`);
+    $("said").textContent = said.join("\n"); // as text, never as HTML
+    return [];
+  },
+  preview: async (port, path) => {
+    showPreview(port, path);
+    return [`showing http://localhost:${port}${path}`];
+  },
+  status: async () => [`folder: ${FOLDER}`, `mounted: ${MOUNT}`, `files: ${(await list()).length}`],
+};
+
+async function previewOrigin(): Promise<string | null> {
+  const res = await fetch("/linux/preview.json");
+  return res.ok ? ((await res.json()) as { origin: string | null }).origin : null;
+}
+
+function showPreview(port: number, path = "/"): void {
+  if (!preview) throw new Error("no preview origin");
+  if (!preview.frame.isConnected) $("preview").append(preview.frame);
+  preview.navigate(port, path);
+}
+
+async function start(): Promise<void> {
+  if (session) return;
+  status("starting…");
+  const dir = await openFolder();
+  // The kernel and the terminal are loaded here, when Linux is asked for, and not with the page.
+  const { startLinux } = await import("../src/linux/session");
+  session = await startLinux($("terminal"), dir, {
+    mountAt: MOUNT,
+    user: USER,
+    suspended,
+    agentNotes: notes,
+    label: "demo: linux",
+    resume: true,
+    relay: null,
+    onChange: (change) => {
+      changes.push(change);
+      void list();
+    },
+    onExit: () => {
+      session = null;
+      status("Linux ended");
+    },
+  });
+  const listener = session.listen(VMHOST_PORT);
+  if (listener) stopVmHost = serveVmHost(listener, actions);
+  const origin = await previewOrigin();
+  if (origin) preview ??= new PreviewHost({ origin, fetch: () => (session ? (url, init) => session!.fetch(url, init) : null), connect: () => (session ? (port) => session!.connect(port) : null) });
+  for (const id of ["suspend", "stop", "show"]) $<HTMLButtonElement>(id).disabled = false;
+  status(`${session.system} · ${session.resumed ? "resumed" : `booted in ${Math.round(session.bootMs)} ms`} · user ${session.user}`);
+}
+
+async function stop(): Promise<void> {
+  stopVmHost();
+  stopVmHost = () => {};
+  const s = session;
+  session = null;
+  await s?.stop();
+  for (const id of ["suspend", "stop", "show"]) $<HTMLButtonElement>(id).disabled = true;
+  status("stopped");
+}
+
+async function suspend(): Promise<void> {
+  const s = session;
+  if (!s) return;
+  status("suspending…");
+  stopVmHost();
+  stopVmHost = () => {};
+  await s.suspend();
+  session = null;
+  for (const id of ["suspend", "stop", "show"]) $<HTMLButtonElement>(id).disabled = true;
+  status("suspended");
+}
+
+$("start").addEventListener("click", () => void start().catch((e) => status(`could not start: ${(e as Error).message}`)));
+$("stop").addEventListener("click", () => void stop());
+$("suspend").addEventListener("click", () => void suspend().catch((e) => status(`could not suspend: ${(e as Error).message}`)));
+$("show").addEventListener("click", () => showPreview(Number($<HTMLInputElement>("port").value)));
+void list();
+
+// For the headless check.
+Object.assign(window, {
+  __demo: {
+    start, stop, suspend, list, showPreview,
+    session: () => session,
+    changes: () => changes,
+    said: () => said,
+    preview: () => preview,
+    write: async (name: string, text: string) => {
+      const w = await (await (await openFolder()).getFileHandle(name, { create: true })).createWritable();
+      await w.write(text);
+      await w.close();
+      await list();
+    },
+    read: async (name: string) => (await (await (await openFolder()).getFileHandle(name)).getFile()).text(),
+    rawNames: async () => { const out: string[] = []; for await (const n of (await openFolder()).keys()) out.push(n); return out.sort(); },
+    reset: async () => { await stop(); await suspended.resetDisk(); await (await navigator.storage.getDirectory()).removeEntry(FOLDER, { recursive: true }).catch(() => {}); folder = null; },
+  },
+});
