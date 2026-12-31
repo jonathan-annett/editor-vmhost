@@ -90,7 +90,6 @@ the editor's side (`host.ts`, `websocket.ts`).
 | 10 | What a browser refuses and the script takes: an address with a fragment (dropped, and connected); no address at all (connects to `undefined` beside the page); `send()` with nothing (sends `"undefined"`); a view of shared memory given to `send()` (nothing sent, nothing thrown) | SyntaxError; TypeError; TypeError; TypeError | the script | yes |
 | 11 | What a browser takes and the script refuses: subprotocols that are a number, `null` (TypeError; a browser takes their text), an object (TypeError; a browser: SyntaxError); `close("3001")`, `close(3000.4)` (InvalidAccessError) | converts first | the script | yes |
 | 12 | To a script that examines it: a socket says `[object EventTarget]`, the class is named `PreviewWebSocket`; none of its properties is enumerable (`for … in` shows nothing of `url`, `send`, `onopen` …); `WebSocket.OPEN` and the other constants on the class can be changed; `binaryType` is a property of each socket; `close.length` is 2; the script's own `_leave()` is there for a page to call | `[object WebSocket]`, `WebSocket`, enumerable, constant, on the prototype, 0, no such method | the script | yes |
-| 13 | On a page with no service worker in charge, a socket fails as soon as the script that made it ends: listeners added after waiting on a settled promise are told nothing | fails after the page's loop has turned | the script | no (layer 1 only) |
 
 ## Differences that are meant
 

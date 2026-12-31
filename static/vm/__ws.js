@@ -111,7 +111,13 @@
       this.#url = to.href;
       const worker = navigator.serviceWorker?.controller;
       if (!worker) {
-        queueMicrotask(() => this.#closed({ code: 1006, reason: "", clean: false }));
+        // Told from a task, as a browser does: what the page does in this turn of its loop is in place first.
+        const turn = new MessageChannel();
+        turn.port1.onmessage = () => {
+          turn.port1.close();
+          this.#closed({ code: 1006, reason: "", clean: false });
+        };
+        turn.port2.postMessage(null);
         return;
       }
       const { port1, port2 } = new MessageChannel();

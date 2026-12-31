@@ -773,16 +773,44 @@ describe.each(PAGE_FORMS)("the page's WebSocket (%s)", (_form, form) => {
       expect(thrown(() => new p.WebSocket("/ws", ["a", "a"]))?.name).toBe("SyntaxError");
       expect(new p.WebSocket("wss://example.com/")).toBeInstanceOf(StandInNative);
     });
-    // Such a socket fails as soon as the script that made it has ended (a microtask), where a browser's own tells
-    // nothing before the page's loop has turned (a task). A page that makes a socket, waits on a promise that is
-    // already settled, and only then adds its listeners is told of the failure in a browser, and of nothing here.
-    // It is a narrow case: a page of the box has a service worker in charge of it but for its first moments.
-    fault("tells of the failure only after the page's loop has turned, as a browser does", async () => {
+    // A browser's own tells nothing before the page's loop has turned (a task). A page that makes a socket, waits on
+    // promises that are already settled, and only then adds its listeners is told of the failure.
+    it("tells of the failure only after the page's loop has turned, as a browser does", async () => {
       const p = pageAt(undefined, false);
       const socket = new p.WebSocket("/ws");
       await Promise.resolve();
       await Promise.resolve();
+      expect(socket.readyState).toBe(0);
       const seen = told(socket);
+      await settle();
+      expect(seen).toEqual(["error (state 3)", 'close 1006 "" false (state 3)']);
+    });
+    it("is closing, and told nothing, until the page's loop has turned when it is closed first", async () => {
+      const p = pageAt(undefined, false);
+      const socket = new p.WebSocket("/ws");
+      socket.close(3000, "no need");
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+      expect(socket.readyState).toBe(2);
+      const seen = told(socket);
+      await settle();
+      expect(seen).toEqual(["error (state 3)", 'close 1006 "" false (state 3)']);
+    });
+    it("fails its sockets in the order they were made, each told once", async () => {
+      const p = pageAt(undefined, false);
+      const seen: string[] = [];
+      for (const name of ["a", "b", "c"]) {
+        const socket = new p.WebSocket("/" + name);
+        for (const type of ["error", "close"]) socket.addEventListener(type, () => seen.push(`${name} ${type}`));
+      }
+      await settle();
+      expect(seen).toEqual(["a error", "a close", "b error", "b close", "c error", "c close"]);
+    });
+    it("fails a socket all the same when the page went away before its loop turned", async () => {
+      const p = pageAt(undefined, false);
+      const socket = new p.WebSocket("/ws");
+      const seen = told(socket);
+      expect(kept(p)).toEqual([]);
+      expect(socket.readyState).toBe(0);
       await settle();
       expect(seen).toEqual(["error (state 3)", 'close 1006 "" false (state 3)']);
     });
