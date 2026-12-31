@@ -1,0 +1,90 @@
+# editor-vmhost: rules for whoever works here
+
+Linux in a browser editor, as a package more than one editor uses. `README.md` says what is
+in it. This file is the rules. It is public: it holds rules and nothing else.
+
+## Who does what
+
+- **Work on a branch and open a pull request. Nothing goes straight to `main`.**
+- **Only the owner merges to `main`, and only the owner makes a `v*` tag.** An agent can
+  prepare a release and cannot make one. A tag is never moved or deleted.
+- **Never edit the `approved` line of `SURFACE.json`.** It is the owner's.
+- Each editor pins a tag, so nothing here reaches an editor until the owner has tagged it
+  and that editor's pin is changed. A release is taken by aceedit first; jzed takes
+  releases marked proven in `RELEASES.md`.
+
+## This repository is public
+
+- **Nothing of anyone's deployment is ever in it**: no address of a relay, no list of
+  allowed origins or hosts, no hostname of a site, nothing about anyone's machines. Not in
+  code, not in tests, not in docs, not in a commit message. Those are options an editor
+  passes, or settings of the service that runs the proxy. `test/boundary.test.ts` holds
+  part of this; the rest is yours to hold.
+- No name of an editor in `src/`: the account, the storage names and the console's label
+  are the editor's to give.
+
+## The surface does not change without the owner's word
+
+`SURFACE.json` is what an editor and its owner agree to. `test/surface.test.ts` fails when
+the code and it differ. If your change makes it fail:
+
+1. Stop and ask whether the change to the surface is wanted at all.
+2. If it is, run `npm run surface`, and put the change to `SURFACE.json` first in the pull
+   request's description, in plain words, for the owner.
+3. A release that changes the surface is never a patch release.
+
+The surface is: `vmhost`'s version line, actions and arguments; the preview's messages;
+the proxy's sources and paths; what the page must allow (`src/page-needs.ts`); the names
+written into the user's folder (`src/fs/hidden-names.ts`); the files written into the machine.
+
+## Rules that travel with this code
+
+They were learnt in the editor this came from. Do not weaken one without the owner's word.
+
+- **Pages from a server in the machine never run on the editor's origin.** They could read
+  its storage. The preview shows them on another origin, and there is no same-origin
+  fallback: `PreviewHost` throws if given the editor's origin. What arrives from the preview
+  is hostile: `checkRequest`, `checkSocket`, `checkSocketUp` and `boxUrl` let it reach only
+  `localhost:<port>` inside the machine. The server in the machine is no more trusted:
+  `websocket.ts` checks and bounds every frame.
+- **What a program in the machine can ask of the editor is a short fixed list, and it is
+  not trusted.** `parseCall` checks every argument. Never add an action that reads the
+  editor's storage, reaches outside the open folder, or evaluates anything in the page.
+  Never show its text as HTML. A question to the user never takes the keyboard and never
+  invents an answer.
+- **A picture of the preview is of the preview alone**, only while the user has allowed
+  it by a click of their own. `capture.ts` restricts the tab's capture to one element and
+  has no fallback that crops: a crop would take in whatever of the editor lies over it.
+- **The proxy is a public proxy, so it stays narrow**: only its listed sources, only paths
+  their patterns allow, GET and HEAD, no query but the block number, nothing of the
+  request passed on but `Range`. A stored file's `ETag` comes from its path.
+- **The machine may write the clipboard and never read it.**
+- **Only the machine's own disk can make it run something at boot, never the folder.**
+  Opening a folder from someone else must not run its code.
+- **The machine is stopped, and suspended, only after its disk is written out.**
+- **A suspended machine is resumed once, in its own folder, and never after another boot.**
+- **The terminal is the editor's named user's shell, never root's.**
+- **Hidden names are never shown to the machine's programs**, and an editor never lists
+  or shares them.
+- **A write the browser refuses is not tried again** for that file or its kind.
+- **`unkernel` is pinned to an exact version**, and the image must be of the same release
+  (`test/linux-release.test.ts`). `uncacheWritten` and `uncacheChanged` in
+  `unix-folder.ts` work around a stale-read fault of that version: keep their tests
+  passing when upgrading.
+- **Nothing is loaded or done on import.** Only `session.ts` imports the kernel and the
+  terminal (`test/boundary.test.ts`).
+- **A release has no install scripts** (`prepare`, `postinstall`), and no dependency that
+  has one.
+
+## Commands
+
+- `npm run typecheck`, `npm test`, `npm run build` (to `dist/`, which is not committed on `main`).
+- `npm run surface`: writes the surface as the code has it into `SURFACE.json`, leaving
+  the owner's approval as it was.
+- The kernel tests need Node 24.20 or later and are skipped below it.
+
+## Not here yet
+
+A demo page with headless checks (boot, preview, suspend, a strict content policy), the
+release script, the preview as parts for an editor with its own service worker, and the
+proxy as a service on another origin.

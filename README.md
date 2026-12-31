@@ -1,0 +1,64 @@
+# editor-vmhost
+
+Linux inside a browser-based code editor.
+
+A real Linux kernel, compiled to WebAssembly ([unkernel](https://github.com/pithings/unkernel)),
+boots in the editor's page with the user's open folder mounted in it. Programs in it can run
+servers that the editor shows in a preview, and can ask the editor for a few things through
+a command called `vmhost`. This package is the engine for that, taken out of the editor it
+was first built in (aceedit) so that more than one editor can use it.
+
+It is **not finished and not released**. Nothing here is a promise of an interface yet.
+
+## What is in it
+
+| Import | What it is | Loads the kernel |
+|---|---|---|
+| `editor-vmhost/hidden-names` | The names the folder layer writes into a user's folder, for an editor to hide | no |
+| `editor-vmhost/folder` | A folder (File System Access handle) as a Unix file system for the kernel | no (types only) |
+| `editor-vmhost/session` | Boots Linux with a folder mounted, terminals, suspend and resume | **yes** |
+| `editor-vmhost/suspend` | Where a suspended machine is kept, and resetting the machine's disk | no |
+| `editor-vmhost/release`, `/clipboard` | The image's release and routes; the clipboard rules | no |
+| `editor-vmhost/preview/*` | Showing a server in the machine from another origin: wire format, the editor's side, a WebSocket client, pictures | no |
+| `editor-vmhost/vmhost/*` | The `vmhost` command: wire format, the editor's side, the command itself | no |
+| `editor-vmhost/worker/*` | Fetch handlers for a Cloudflare Worker: the proxy for the image and Debian's archive, the preview origin's files | no |
+| `editor-vmhost/static/vm/*` | The preview origin's own files | |
+| `editor-vmhost/notes/*` | Notes for an AI agent working inside the machine, for the editor to install | |
+
+Only `session` imports the kernel and the terminal, so an editor can take everything else
+when its page loads and `import()` the session when the user asks for Linux.
+
+## What an editor has to provide
+
+- A folder the user opened, as a `FileSystemDirectoryHandle` with write access.
+- An element for the terminal.
+- Names: the account in the machine, where a suspended machine is kept. **An editor's
+  names must never change once it has users**: a machine's disk has the account it was
+  first booted with.
+- For the preview: a second origin, so that pages from the machine never run on the
+  editor's own.
+- A page that allows what `src/page-needs.ts` lists (see "The surface").
+
+## The surface
+
+`SURFACE.json` records what an editor and its owner agree to when they take a release:
+what `vmhost` may ask of the editor, the preview's messages, what the proxy fetches, what
+the page must allow, the names written into the user's folder, and the files written into
+the machine. A test fails when the code no longer matches that file, so the surface cannot
+change without that file changing, and that change is what the owner approves.
+
+## Using it
+
+Not from npm. An editor depends on a tag of this repository and pins it:
+
+```json
+"editor-vmhost": "github:jonathan-annett/editor-vmhost#v0.1.0"
+```
+
+There is no such tag yet.
+
+## Licence
+
+MIT (see `LICENSE`). It depends on unkernel, whose own licence is MIT for its code and
+GPL-2.0 for the Linux kernel it carries; this package does not include unkernel, it
+depends on it.

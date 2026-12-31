@@ -1,0 +1,106 @@
+{
+  "approved": {
+    "by": null,
+    "on": null,
+    "note": "Not approved yet. Only the owner changes this line."
+  },
+  "surface": {
+    "vmhost": {
+      "version": "vmhost/1",
+      "actions": [
+        "ask",
+        "look",
+        "open",
+        "preview",
+        "status",
+        "toast"
+      ],
+      "usage": [
+        "vmhost: ask the editor that hosts this machine for something",
+        "",
+        "  vmhost open FILE              open a file of the folder in the editor",
+        "  vmhost toast TEXT             show a short message to the user",
+        "  vmhost preview [--tab] PORT [PATH]",
+        "                                show a server of this machine in the editor's preview,",
+        "                                or with --tab in a browser tab of its own",
+        "  vmhost look [--html]          what the preview shows now, as text: the page's address,",
+        "                                title, console messages and visible text (--html: its",
+        "                                markup too). The preview must be open in the panel.",
+        "  vmhost look --html-only       the page's markup as it is now, and nothing else",
+        "  vmhost look --image FILE      a picture of the preview as it is now, written to FILE",
+        "                                (a PNG). The user has to allow it first, with \"Let Linux",
+        "                                see\" in the Linux panel; it shows the preview only.",
+        "  vmhost status                 what is open in the editor",
+        "  vmhost ask [--other] [--timeout SECONDS [--default CHOICE]] QUESTION [CHOICE...]",
+        "                                put a question to the user, wait, and print the answer:",
+        "                                the choice they picked, or with --other what they typed.",
+        "                                It waits as long as it takes, unless --timeout is given;",
+        "                                then --default, if given, is printed as the answer.",
+        "",
+        "It exits 0 if the editor did it, 1 with the reason if it did not, and 2 if a",
+        "question got no answer (dismissed, or timed out with no default).",
+        "",
+        "  vmhost ask \"Milk in your coffee?\" yes no",
+        "  vmhost ask --other \"Milk in your coffee?\" yes no",
+        "  vmhost ask --timeout 60 --default no \"Overwrite the build folder?\" yes no"
+      ]
+    },
+    "preview": {
+      "messages": [
+        "preview:connect",
+        "preview:ready",
+        "preview:request",
+        "preview:socket"
+      ]
+    },
+    "proxy": {
+      "sources": {
+        "image": {
+          "base": "https://github.com/pithings/unkernel/releases/download/",
+          "allow": "/^v\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?\\/(?:debian|alpine)\\.erofs$/",
+          "stored": "/^/"
+        },
+        "deb": {
+          "base": "https://deb.debian.org/",
+          "allow": "/^(?:debian|debian-security)\\/(?:dists|pool)(?:\\/[A-Za-z0-9][A-Za-z0-9._+~%-]*)+$/",
+          "stored": "/^(?:debian|debian-security)\\/pool\\//"
+        }
+      },
+      "query": "/^\\?kwb=\\d{1,6}$/"
+    },
+    "page": {
+      "policyAdditions": [
+        "script-src 'wasm-unsafe-eval'",
+        "worker-src blob:"
+      ],
+      "browserNeeds": [
+        "WebAssembly JSPI (WebAssembly.Suspending, WebAssembly.promising)",
+        "the origin private file system, with createWritable",
+        "Web Workers"
+      ],
+      "connections": [
+        "the proxy for the Debian image and archive (an option; the page's own origin by default)",
+        "a Wisp relay over wss:, only if the editor gives one"
+      ]
+    },
+    "folder": {
+      "hiddenNames": [
+        "export const UNIX_META_FILE = \".unixmeta.json\";",
+        "export function isHiddenName(name: string): boolean {",
+        "  const lower = name.toLowerCase();",
+        "  return lower === UNIX_META_FILE || lower.endsWith(\".crswap\");",
+        "}"
+      ]
+    },
+    "machine": {
+      "files": [
+        ".vmhost/startup",
+        ".vmhost/startup.log",
+        "/etc/claude-code/CLAUDE.md",
+        "/usr/local/bin/pbcopy",
+        "/usr/local/bin/shutdown",
+        "/usr/local/bin/vmhost"
+      ]
+    }
+  }
+}

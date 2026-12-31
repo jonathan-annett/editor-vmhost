@@ -1,0 +1,104 @@
+{
+  "name": "editor-vmhost",
+  "version": "0.1.0",
+  "description": "Linux in a browser editor: a folder mounted in a WebAssembly kernel, a preview of its servers, and a command by which its programs ask the editor for things.",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": [
+    "**/*.css"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jonathan-annett/editor-vmhost.git"
+  },
+  "files": [
+    "dist",
+    "static",
+    "notes",
+    "SURFACE.json",
+    "RELEASES.md",
+    "LICENSE",
+    "README.md"
+  ],
+  "exports": {
+    "./hidden-names": {
+      "types": "./dist/fs/hidden-names.d.ts",
+      "default": "./dist/fs/hidden-names.js"
+    },
+    "./folder": {
+      "types": "./dist/fs/unix-folder.d.ts",
+      "default": "./dist/fs/unix-folder.js"
+    },
+    "./session": {
+      "types": "./dist/linux/session.d.ts",
+      "default": "./dist/linux/session.js"
+    },
+    "./suspend": {
+      "types": "./dist/linux/suspend.d.ts",
+      "default": "./dist/linux/suspend.js"
+    },
+    "./release": {
+      "types": "./dist/linux/release.d.ts",
+      "default": "./dist/linux/release.js"
+    },
+    "./clipboard": {
+      "types": "./dist/linux/clipboard.d.ts",
+      "default": "./dist/linux/clipboard.js"
+    },
+    "./preview/protocol": {
+      "types": "./dist/preview/protocol.d.ts",
+      "default": "./dist/preview/protocol.js"
+    },
+    "./preview/host": {
+      "types": "./dist/preview/host.d.ts",
+      "default": "./dist/preview/host.js"
+    },
+    "./preview/websocket": {
+      "types": "./dist/preview/websocket.d.ts",
+      "default": "./dist/preview/websocket.js"
+    },
+    "./preview/capture": {
+      "types": "./dist/preview/capture.d.ts",
+      "default": "./dist/preview/capture.js"
+    },
+    "./vmhost/protocol": {
+      "types": "./dist/vmhost/protocol.d.ts",
+      "default": "./dist/vmhost/protocol.js"
+    },
+    "./vmhost/server": {
+      "types": "./dist/vmhost/server.d.ts",
+      "default": "./dist/vmhost/server.js"
+    },
+    "./vmhost/guest": {
+      "types": "./dist/vmhost/guest.d.ts",
+      "default": "./dist/vmhost/guest.js"
+    },
+    "./worker/linux-proxy": {
+      "types": "./dist/worker/linux-proxy.d.ts",
+      "default": "./dist/worker/linux-proxy.js"
+    },
+    "./worker/preview": {
+      "types": "./dist/worker/preview.d.ts",
+      "default": "./dist/worker/preview.js"
+    },
+    "./static/*": "./static/*",
+    "./notes/*": "./notes/*",
+    "./surface": "./SURFACE.json"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "build": "tsc -p tsconfig.build.json",
+    "surface": "node scripts/surface.mjs --write"
+  },
+  "dependencies": {
+    "@xterm/addon-fit": "0.11.0",
+    "@xterm/xterm": "6.0.0",
+    "unkernel": "0.3.0-261211-8c60aa6"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}
