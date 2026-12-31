@@ -152,19 +152,22 @@ export const connectLocal: BoxConnect = (port) =>
  * `order` is for a socket the page closes while it is still connecting,
  * where two things race: "connection first" holds back what the page says
  * until the connection is made, "goodbye first" holds back the connection
- * until the page has said something.
+ * until the page has said something, and "open first" holds back what the
+ * page says until the editor's side has said that the socket is open.
  *
  * `age` makes one side behave as it did in the first form of the socket's
  * messages (the script and the editor's code are not always of one version):
  * "an older editor" does not say what it takes when a socket opens, drops a
  * socket whose goodbye has no code, as its check of what a page sends did,
- * and says of a close only whether it was clean; "an older script" is not
+ * says of a close only whether it was clean, and puts a goodbye that comes
+ * while the socket is connecting aside until it is open, where the one of
+ * now gives the attempt up; "an older script" is not
  * told what the editor takes, so the script says what one from before said
  * (always a code), and is not told that a close has no error to tell, which
  * one from before does not look at. (The script of the first release itself
  * is RELEASED_FORM.)
  */
-export function editorFor(connect: BoxConnect = connectLocal, order?: "connection first" | "goodbye first", age?: "an older editor" | "an older script") {
+export function editorFor(connect: BoxConnect = connectLocal, order?: "connection first" | "goodbye first" | "open first", age?: "an older editor" | "an older script") {
   const ports = new Set<MessagePort>();
   const live = new Set<{ drop(): void }>();
   return {
@@ -178,6 +181,8 @@ export function editorFor(connect: BoxConnect = connectLocal, order?: "connectio
         let made!: () => void;
         // A turn after the connection is made: by then the editor has it.
         const connected = new Promise<void>((r) => (made = r)).then(() => new Promise<void>((r) => setTimeout(r, 0)));
+        let open!: () => void;
+        const opened = new Promise<void>((r) => (open = r));
         const served = serveSocket(
           (message as { socket?: unknown }).socket,
           async (port) => {
@@ -189,6 +194,7 @@ export function editorFor(connect: BoxConnect = connectLocal, order?: "connectio
             }
           },
           (down, list) => {
+            if (down.type === "open") open();
             if (age && down.type === "open") return back.postMessage({ type: "open", protocol: down.protocol });
             if (age && down.type === "close") return back.postMessage({ type: "close", code: down.code, reason: down.reason, clean: down.clean });
             back.postMessage(down, list ?? []);
@@ -199,15 +205,18 @@ export function editorFor(connect: BoxConnect = connectLocal, order?: "connectio
           },
         );
         live.add(served);
+        /** What was held back has been given: that the page let go of its port is heard after what it said before. */
+        let given: Promise<void> = Promise.resolve();
         back.onmessage = (e) => {
           const up = e.data as { type?: unknown; code?: unknown } | null;
           // Before a goodbye could have no code, one without was no message a page could send: null to the check.
           const data: unknown = age === "an older editor" && up?.type === "close" && typeof up.code !== "number" ? null : e.data;
-          if (order === "connection first") void connected.then(() => served.up(data));
+          if (order === "connection first") given = connected.then(() => served.up(data));
+          else if (order === "open first" || (age === "an older editor" && up?.type === "close")) given = opened.then(() => served.up(data));
           else served.up(data);
           said();
         };
-        back.addEventListener("close", () => served.drop());
+        back.addEventListener("close", () => void given.then(() => served.drop()));
       },
     },
     /** Ends what is still open. */

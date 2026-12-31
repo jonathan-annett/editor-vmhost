@@ -152,6 +152,25 @@ const failed = { event: "error", class: "Event", state: 3, on: "the socket" };
 const closed = (code, reason, wasClean) => ({ event: "close", class: "CloseEvent", state: 3, on: "the socket", code, reason, wasClean });
 const message = (data) => ({ event: "message", class: "MessageEvent", state: 1, on: "the socket", origin: "ws://localhost:PORT", data });
 
+/**
+ * A socket the page closes while it is connecting, by `how`: its state before and after, what the page is told
+ * of it, and what it is at last, `wait` ms after its close, when whatever the server did has come.
+ */
+async function givenUp(env, address, how, wait = 30) {
+  const socket = new env.WebSocket(address);
+  const w = watch(socket);
+  const before = socket.readyState;
+  const did = tried(() => how(socket));
+  const after = socket.readyState;
+  await w.done();
+  await new Promise((r) => setTimeout(r, wait));
+  return `state ${before}, close(): ${did}, state ${after}; then ${outline(w.trace)}; at last state ${socket.readyState}, protocol "${socket.protocol}"`;
+}
+
+/** What `givenUp` gives of a browser's own WebSocket, and why Node's own is not the measure of it. */
+const GIVEN_UP = 'state 0, close(): ok, state 2; then error, close 1006 "" false; at last state 3, protocol ""';
+const STAYS_CLOSING = "a socket of Node's own that was closed while connecting stays closing (state 2) after it was told the close";
+
 /** The events of a trace in a line: what was told, and of a close its code, reason and whether it was clean. */
 const outline = (trace) => trace.filter((t) => t.event).map((t) => (t.event === "close" ? `close ${t.code} "${t.reason}" ${t.wasClean}` : t.event === "message" ? `message ${t.data}` : t.event)).join(", ");
 
@@ -473,7 +492,6 @@ export const scenarios = [
   {
     name: "send() while connecting throws, and close() then gives up the connection",
     expect: "same",
-    racy: true,
     inNode: {
       why: "Node's own WebSocket tells the error and the close inside close(), before it returns",
       own: [{ note: "send: DOMException: InvalidStateError, state 0" }, { note: "close: ok, state 2" }, { note: "send after close: ok, close again: ok" }, failed, closed(1006, "", false)],
@@ -489,17 +507,124 @@ export const scenarios = [
   },
   {
     name: "close() while connecting to a server that would have answered is an error and 1006",
-    expect: "fault",
-    racy: true,
-    why: "the editor waits for the connection and then says a proper goodbye, so the page is told of a clean close with 1000 and no error; a browser fails the connection",
+    expect: "same",
     inNode: { why: "Node's own WebSocket tells the error and the close inside close(), before it returns", own: [{ note: "after close(): state 2" }, failed, closed(1006, "", false)] },
-    orElse: [{ note: "after close(): state 2" }, closed(1000, "", true)],
     run: async (env) => {
       const socket = new env.WebSocket(env.at("/echo"));
       const w = watch(socket);
       socket.close();
       w.note(`after close(): state ${socket.readyState}`);
       return w.done();
+    },
+  },
+  {
+    name: "close() while connecting fails the connection with a code, with a code and a reason, and with none, and one it refuses leaves the socket connecting",
+    expect: "same",
+    inNode: {
+      why: STAYS_CLOSING,
+      own: [
+        ...["no code", "no code, given as undefined", "1000", "a code of the page's own", "a code and a reason", "a code as text"].map((name) => `${name}: ${GIVEN_UP}`),
+        'a code that is not valid: DOMException: InvalidAccessError, a reason that is too long: DOMException: SyntaxError, state 0; then open, close 1000 "" true',
+      ],
+    },
+    run: async (env) => {
+      const out = [];
+      for (const [name, args] of [["no code", []], ["no code, given as undefined", [undefined]], ["1000", [1000]], ["a code of the page's own", [3001]], ["a code and a reason", [4999, "changed my mind"]], ["a code as text", ["3000"]]]) {
+        out.push(`${name}: ${await givenUp(env, env.at("/echo"), (socket) => socket.close(...args))}`);
+      }
+      const socket = new env.WebSocket(env.at("/echo"));
+      const w = watch(socket);
+      const refused = `a code that is not valid: ${tried(() => socket.close(1001))}, a reason that is too long: ${tried(() => socket.close(1000, "x".repeat(124)))}, state ${socket.readyState}`;
+      if (await w.opened()) socket.close(1000);
+      out.push(`${refused}; then ${outline(await w.done())}`);
+      return out;
+    },
+  },
+  {
+    name: "a socket closed while connecting is told an error and 1006, and never that it is open, whatever the server does then",
+    expect: "same",
+    inNode: {
+      why: STAYS_CLOSING,
+      own: ["a server that answers after a while", "a server that never answers", "a server that answers 404", "a server that answers wrongly", "a server that sends messages at once", "a server that says goodbye at once", "a server that ends the connection at once", "a port on which nothing listens"].map((name) => `${name}: ${GIVEN_UP}`),
+    },
+    run: async (env) => {
+      const out = [];
+      for (const [name, address, wait] of [
+        ["a server that answers after a while", env.at("/slow?ms=150"), 400],
+        ["a server that never answers", env.at("/hang"), 30],
+        ["a server that answers 404", env.at("/404"), 30],
+        ["a server that answers wrongly", env.at("/bad-accept"), 30],
+        ["a server that sends messages at once", env.at("/burst?n=5&then=stay"), 30],
+        ["a server that says goodbye at once", env.at("/close?code=4001&reason=bye"), 30],
+        ["a server that ends the connection at once", env.at("/drop"), 30],
+        ["a port on which nothing listens", env.nowhere, 30],
+      ]) {
+        out.push(`${name}: ${await givenUp(env, address, (socket) => socket.close(), wait)}`);
+      }
+      return out;
+    },
+  },
+  {
+    name: "a socket closed while connecting is told from a task: not in close(), not before the listeners added after it, and once",
+    expect: "same",
+    inNode: {
+      why: "Node's own WebSocket tells the error and the close inside close(), before it returns",
+      own: [
+        "told inside close(): nothing; a second close(): ok, send(): ok, state 2; told after ten microtasks: nothing, state 2",
+        'listeners added after close() returned: error, close 1006 "" false',
+        "handlers set before it: error, close 1006 false; at last state 3",
+        'closed from a microtask after it was made: state 0, then 2; then error, close 1006 "" false',
+      ],
+    },
+    run: async (env) => {
+      const socket = new env.WebSocket(env.at("/echo"));
+      const early = [];
+      socket.onerror = () => early.push("error");
+      socket.onclose = (e) => early.push(`close ${e.code} ${e.wasClean}`);
+      socket.onopen = () => early.push("open");
+      socket.close();
+      const inside = early.join(", ") || "nothing";
+      const again = `a second close(): ${tried(() => socket.close(3000, "again"))}, send(): ${tried(() => socket.send("late"))}, state ${socket.readyState}`;
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+      const out = [`told inside close(): ${inside}; ${again}; told after ten microtasks: ${early.join(", ") || "nothing"}, state ${socket.readyState}`];
+      const w = watch(socket);
+      await w.done();
+      await turn();
+      await turn();
+      out.push(`listeners added after close() returned: ${outline(w.trace)}`, `handlers set before it: ${early.join(", ")}; at last state ${socket.readyState}`);
+      const later = new env.WebSocket(env.at("/echo"));
+      const w2 = watch(later);
+      await Promise.resolve();
+      const before = later.readyState;
+      later.close();
+      out.push(`closed from a microtask after it was made: state ${before}, then ${later.readyState}; then ${outline(await w2.done())}`);
+      return out;
+    },
+  },
+  {
+    name: "a hundred sockets closed while connecting are each told an error and 1006, and none is in the way of those made after",
+    expect: "same",
+    inNode: {
+      why: STAYS_CLOSING,
+      own: ['100 closed while connecting: error, close 1006 "" false; states 3', '32 of 32 made after them opened: open, close 1000 "" true'],
+    },
+    run: async (env) => {
+      const given = [];
+      for (let i = 0; i < 100; i++) {
+        const socket = new env.WebSocket(env.at(`/hang?attempt=${i}`));
+        given.push(watch(socket));
+        socket.close();
+      }
+      const told = await Promise.all(given.map((w) => w.done()));
+      // The editor hears of each a moment after its page was told.
+      await new Promise((r) => setTimeout(r, 500));
+      // As many as the editor serves at once (MAX_SOCKETS), all at once: an attempt still held would leave one of them out.
+      const after = Array.from({ length: 32 }, (_, i) => watch(new env.WebSocket(env.at(`/echo?after=${i}`))));
+      const opened = await Promise.all(after.map((w) => w.opened()));
+      for (const w of after) w.socket.close(1000);
+      const ends = await Promise.all(after.map((w) => w.done()));
+      const kinds = (traces) => [...new Set(traces.map(outline))].join(" | ");
+      return [`${told.length} closed while connecting: ${kinds(told)}; states ${[...new Set(given.map((w) => w.socket.readyState))]}`, `${opened.filter(Boolean).length} of ${after.length} made after them opened: ${kinds(ends)}`];
     },
   },
   {

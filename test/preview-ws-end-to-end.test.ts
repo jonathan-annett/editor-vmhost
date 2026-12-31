@@ -72,7 +72,7 @@ const fault = process.env.SHOW_FAULTS ? it : it.fails;
 // Node has a WebSocket of its own from 22, and CloseEvent as a global from 23: below that there is nothing to compare with.
 const canCompare = typeof WebSocket === "function" && typeof CloseEvent === "function";
 
-let server: { port: number; live(origin?: string): string[]; ended: { path: string; goodbye: unknown }[]; close(): Promise<void> };
+let server: { port: number; asked: { path: string }[]; live(origin?: string): string[]; ended: { path: string; goodbye: unknown }[]; close(): Promise<void> };
 let dead = 0;
 beforeAll(async () => {
   server = await wsServer();
@@ -119,18 +119,82 @@ describe.skipIf(!canCompare).each(PAGE_FORMS)("a page's WebSocket against a real
     }
   }
 
-  // close() while the socket is still connecting races with the connection itself. Both orders, each made to happen.
+  // close() while the socket is still connecting races with the connection itself: the editor's side may hear of
+  // the goodbye before it has the connection, with the connection made and the server not yet asked or not yet
+  // heard from, or when it has already said that the socket is open. Each order is made to happen, and the page
+  // is told the same in each, by the script itself: an error and a close with 1006, as by a browser.
   describe("close() while connecting", () => {
     const hanging = scenario("send() while connecting throws");
     const answering = scenario("close() while connecting to a server that would have answered");
-    it("gives up at once, as a browser does, when the editor has the connection before it hears of the goodbye", async () => {
-      expect(await run(hanging, previews("connection first"))).toEqual(filled(hanging.inNode!.own));
+    const orders = ["goodbye first", "connection first", "open first"] as const;
+    /** A socket to `path` that the page closes at once, and what the page was told of it by the time it is closed. */
+    const givenUp = async (WS: unknown, path: string) => {
+      const w = watch(new (WS as typeof WebSocket)(at(path)));
+      w.socket.close();
+      return (await w.done()).filter((t) => t.event).map((t) => (t.event === "close" ? `close ${t.code} "${t.reason}" ${t.wasClean}` : t.event));
+    };
+    const failed = ["error", 'close 1006 "" false'];
+
+    it.each(orders)("is an error and 1006, as in a browser, to a server that would have answered and to one that never does (%s)", async (order) => {
+      expect(await run(answering, previews(order))).toEqual(filled(answering.inNode!.own));
+      // A server that never answers is never heard to open the socket: that order cannot be made.
+      if (order !== "open first") expect(await run(hanging, previews(order))).toEqual(filled(hanging.inNode!.own));
     });
-    fault(`is an error and 1006, as in a browser, when the editor hears of the goodbye before it has the connection (${answering.why})`, async () => {
-      expect(await run(answering, previews("goodbye first"))).toEqual(filled(answering.inNode!.own));
+    // An older editor's side puts the goodbye aside, connects, says a proper goodbye and tells a clean close with
+    // 1000, or tells nothing until the handshake's 10 s are over. The script of now has told the page by then, and
+    // gives it nothing of that.
+    it.each(orders)("is the same with an older editor's side, whatever that says then, and when (%s)", async (order) => {
+      const WS = previews(order, "an older editor");
+      for (const path of order === "open first" ? ["/echo"] : ["/echo", "/hang"]) {
+        const w = watch(new WS(at(path)));
+        const began = Date.now();
+        w.socket.close();
+        await w.done();
+        expect(Date.now() - began).toBeLessThan(1000);
+        await new Promise((r) => setTimeout(r, 100));
+        expect(w.trace.filter((t) => t.event).map((t) => (t.event === "close" ? `close ${t.code} "${t.reason}" ${t.wasClean}` : t.event)), path).toEqual(failed);
+      }
+      expect(await run(answering, WS)).toEqual(filled(answering.inNode!.own));
     });
-    it("leaves nothing open at the server either way", async () => {
-      await run(answering, previews("goodbye first"));
+    it("tells the page at once, also of a server that is slow to answer or never does", async () => {
+      for (const order of ["goodbye first", "connection first"] as const) {
+        for (const path of ["/hang", "/slow?ms=2000"]) {
+          const began = Date.now();
+          expect(await givenUp(previews(order), path), `${order}: ${path}`).toEqual(failed);
+          expect(Date.now() - began, `${order}: ${path}`).toBeLessThan(1000);
+        }
+      }
+    });
+    it("lets the attempt go at once: the editor's side keeps nothing of it, and nothing stays open at the server", async () => {
+      for (const order of ["goodbye first", "connection first"] as const) {
+        for (const path of ["/hang", "/slow?ms=2000", "/echo"]) {
+          const WS = previews(order);
+          await givenUp(WS, path);
+          await vi.waitFor(() => expect(editor.live.size, `${order}: ${path}`).toBe(0), 1000);
+        }
+      }
+      await vi.waitFor(() => expect(left()).toEqual([]), 5000);
+    });
+    it("asks nothing of the server when the editor hears of the goodbye before it has the connection", async () => {
+      expect(await givenUp(previews("goodbye first"), "/echo?never=asked")).toEqual(failed);
+      await new Promise((r) => setTimeout(r, 50));
+      expect(server.asked.some((a) => a.path === "/echo?never=asked")).toBe(false);
+    });
+    // By then the connection is a WebSocket, and to the editor's side this is a goodbye like any other. The page
+    // was told by the script that its socket failed, and is told nothing more.
+    it("says goodbye to the server when the editor's side had already said that the socket is open, and tells the page nothing of it", async () => {
+      const WS = previews("open first");
+      const w = watch(new WS(at("/echo?given=up")));
+      w.socket.close(3001, "changed my mind");
+      await w.done();
+      await vi.waitFor(() => expect(server.ended.find((e) => e.path === "/echo?given=up")).toEqual({ path: "/echo?given=up", goodbye: 3001 }));
+      await new Promise((r) => setTimeout(r, 50));
+      expect(w.trace.filter((t) => t.event).map((t) => (t.event === "close" ? `close ${t.code} "${t.reason}" ${t.wasClean}` : t.event))).toEqual(failed);
+      await vi.waitFor(() => expect(left()).toEqual([]), 5000);
+      expect(editor.live.size).toBe(0);
+    });
+    it("leaves nothing open at the server in any order", async () => {
+      for (const order of orders) await run(answering, previews(order));
       await vi.waitFor(() => expect(left()).toEqual([]), 5000);
     });
   });
@@ -257,33 +321,33 @@ describe.skipIf(!canCompare)("the editor's side of a page's WebSocket", () => {
   /** A connection whose other end never says anything. */
   const silent = (): ByteDuplex => ({ readable: new ReadableStream<Uint8Array>(), writable: new WritableStream<Uint8Array>() });
 
-  // A fault of the editor's side (host.ts), kept as it is: a goodbye that comes while the connection is
-  // being made is put aside until the socket is open, "as the RFC wants". A page that gives up on a
-  // server that is slow to answer is told nothing until the handshake's own 10 s have passed; a browser
-  // tells it at once (error, then close with 1006). Seen in Chrome too (npm run check:ws tells how
-  // long the scenario took). It hurts a page that tries again on a timer of its own: every attempt it
-  // gave up stays, and counts against MAX_SOCKETS, for 10 s.
-  fault("tells a page that closed while connecting at once, also when the goodbye came before the connection", async () => {
+  // A page that gives up on a server that is slow to answer is told at once, and its attempt is let go at once:
+  // one that stayed until the handshake's own 10 s had passed would count against MAX_SOCKETS for as long, for a
+  // page that tries again on a timer of its own.
+  it("tells a page that closed while connecting at once, also when the goodbye came before the connection", async () => {
     vi.useFakeTimers();
     const down: SocketDown[] = [];
+    let done = 0;
     let give!: (stream: ByteDuplex) => void;
-    const served = serveSocket({ port: 3000, path: "/", protocols: [] }, () => new Promise<ByteDuplex>((r) => (give = r)), (m) => void down.push(m), () => {});
+    const served = serveSocket({ port: 3000, path: "/", protocols: [] }, () => new Promise<ByteDuplex>((r) => (give = r)), (m) => void down.push(m), () => done++);
     served.up({ type: "close", code: 1000, reason: "" });
+    // Before the connection is there, and with no time gone by.
+    expect([down, done]).toEqual([[{ type: "close", code: 1006, reason: "", clean: false }], 1]);
     give(silent());
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(down).toEqual([{ type: "close", code: 1006, reason: "", clean: false }]);
+    await vi.advanceTimersByTimeAsync(11000);
+    expect([down.length, done]).toEqual([1, 1]);
   });
-  it("tells such a page only when the handshake's 10 s are over, as it is now", async () => {
+  it("tells such a page at once when the server has been asked and has not answered", async () => {
     vi.useFakeTimers();
     const down: SocketDown[] = [];
-    let give!: (stream: ByteDuplex) => void;
-    const served = serveSocket({ port: 3000, path: "/", protocols: [] }, () => new Promise<ByteDuplex>((r) => (give = r)), (m) => void down.push(m), () => {});
-    served.up({ type: "close", code: 1000, reason: "" });
-    give(silent());
-    await vi.advanceTimersByTimeAsync(9900);
+    let done = 0;
+    const served = serveSocket({ port: 3000, path: "/", protocols: [] }, async () => silent(), (m) => void down.push(m), () => done++);
+    await vi.advanceTimersByTimeAsync(1000);
     expect(down).toEqual([]);
-    await vi.advanceTimersByTimeAsync(200);
-    expect(down).toEqual([{ type: "close", code: 1006, reason: "", clean: false }]);
+    served.up({ type: "close", code: 1000, reason: "" });
+    expect([down, done]).toEqual([[{ type: "close", code: 1006, reason: "", clean: false }], 1]);
+    await vi.advanceTimersByTimeAsync(11000);
+    expect([down.length, done]).toEqual([1, 1]);
   });
 
   it("takes a message of exactly the bound from a page, and none over it", async () => {
@@ -303,12 +367,13 @@ describe.skipIf(!canCompare)("the editor's side of a page's WebSocket", () => {
 // A browser may hold the script of an earlier release (the preview's service worker keeps it for when there is no
 // network) while the editor's side is of now. This is that script itself, not a stand-in: the file of release
 // v0.1.1 as it was served, with the editor's serveSocket and runWebSocket of now and a real server. It has the
-// faults that were put right since, so the suite is not run against it: only that what it did then, it still does.
+// faults that were put right since, so the suite is not run against it: only that what it did then, it still does, but for
+// a socket its page closes while connecting, which it is now told as a browser tells it.
 describe.skipIf(!canCompare)("a page that still has the script of the first release that could be used (v0.1.1) is served by the editor of now as it was then", () => {
   let editor: ReturnType<typeof editorFor>;
   afterEach(() => editor?.close());
-  const released = () => {
-    editor = editorFor();
+  const released = (order?: Parameters<typeof editorFor>[1]) => {
+    editor = editorFor(connectLocal, order);
     return page(RELEASED_FORM, { at: `https://preview.example/vm/${server.port}/`, controller: editor.controller, native: WebSocket });
   };
   const outline = (trace: Told[]) => trace.filter((t) => t.event).map((t) => (t.event === "close" ? `close ${t.code} "${t.reason}" ${t.wasClean}` : t.event === "message" ? `message ${(t as { data?: unknown }).data}` : t.event));
@@ -388,6 +453,32 @@ describe.skipIf(!canCompare)("a page that still has the script of the first rele
     expect(outline(await watch(new WS(`ws://localhost:${dead}/`)).done())).toEqual(["error", 'close 1006 "" false']);
     expect(outline(await watch(new WS(at("/bad?frame=reserved"))).done())).toEqual(["open", "error", 'close 1006 "" false']);
   });
+  // That release waits to be told by the editor's side, which then said a proper goodbye and told a clean close
+  // with 1000, or nothing for as long as the server did not answer. The editor's side of now lets the attempt go
+  // and tells it at once that the socket failed: the page is told what a browser tells.
+  it("is told an error and a close with 1006, at once, when the page closes a socket that is still connecting: not as that release did, and as a browser does", async () => {
+    for (const order of ["goodbye first", "connection first"] as const) {
+      // A server that answers at once has opened the socket by the time the editor's side has the connection: below.
+      for (const path of order === "goodbye first" ? ["/echo", "/hang", "/slow?ms=2000"] : ["/hang", "/slow?ms=2000"]) {
+        const socket = new (released(order).WebSocket)(at(path));
+        const w = watch(socket);
+        const began = Date.now();
+        socket.close();
+        expect(socket.readyState).toBe(2);
+        expect(outline(await w.done()), `${order}: ${path}`).toEqual(["error", 'close 1006 "" false']);
+        expect(Date.now() - began, `${order}: ${path}`).toBeLessThan(1000);
+        expect(editor.live.size).toBe(0);
+      }
+    }
+    await vi.waitFor(() => expect(left()).toEqual([]), 5000);
+  });
+  it("is told a clean close with 1000, as that release was, when the editor's side had already said that the socket is open", async () => {
+    const socket = new (released("open first").WebSocket)(at("/echo?released=opened"));
+    const w = watch(socket);
+    socket.close();
+    expect(outline(await w.done())).toEqual(['close 1000 "" true']);
+    expect(await goodbye("/echo?released=opened")).toBe(1000);
+  });
   it("leaves nothing open at the server", async () => {
     const WS = released().WebSocket;
     const w = watch(new WS(at("/echo")));
@@ -465,6 +556,24 @@ describe.skipIf(!canCompare).each(PAGE_FORMS)("a page's WebSocket by way of the 
     await Promise.all([...sockets.slice(1, MAX_SOCKETS), again].map((w) => w.done()));
     await vi.waitFor(() => expect(left()).toEqual([]), 5000);
   });
+
+  it(`gives the place of a socket closed while connecting back at once: after a hundred of them, ${MAX_SOCKETS} more open at once`, async () => {
+    const WS = pageOf().WebSocket;
+    const hundred = scenario("a hundred sockets closed while connecting");
+    expect(await run(hundred, WS)).toEqual(await browsers(hundred));
+    // And with no time between: each is made, closed and told, and the next is made at once, as by a page that tries again.
+    for (let i = 0; i < 100; i++) {
+      const w = watch(new WS(at(i % 2 ? "/hang" : "/slow?ms=3000")));
+      w.socket.close();
+      expect(outline(await w.done())).toEqual(["error", "close 1006 false"]);
+    }
+    await new Promise((r) => setTimeout(r, 50));
+    const sockets = Array.from({ length: MAX_SOCKETS }, () => watch(new WS(at("/echo"))));
+    expect((await Promise.all(sockets.map((w) => w.opened()))).filter(Boolean).length).toBe(MAX_SOCKETS);
+    for (const w of sockets) w.socket.close(1000);
+    await Promise.all(sockets.map((w) => w.done()));
+    await vi.waitFor(() => expect(left()).toEqual([]), 5000);
+  }, 30_000);
 
   it("says goodbye to the server for a page that goes away, with 1000 (a browser says 1001)", async () => {
     const p = pageOf();

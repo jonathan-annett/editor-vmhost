@@ -188,6 +188,8 @@ export function installPage(win: PageWindow): void {
     #bare = false;
     /** Whether the page was told that the socket is open: one that never was has failed, however it ends. */
     #opened = false;
+    /** Whether the page gave the socket up by close() while it was connecting: it is told so by the script, and nothing the editor's side then says is for it. */
+    #gaveUp = false;
 
     constructor(url: string | URL, protocols: string | string[] = []) {
       // An address must be given, whatever it is: undefined is the address "undefined", and none at all is refused.
@@ -218,8 +220,10 @@ export function installPage(win: PageWindow): void {
       this.#port = port1;
       open.set(this, () => this.#leave());
       port1.onmessage = ({ data }) => {
+        // Given up while it was connecting: the page is told of that alone, whatever the editor's side says.
+        if (this.#gaveUp) return;
         if (data?.type === "open") {
-          if (this.#state !== 0) return; // closed while it was connecting
+          if (this.#state !== 0) return;
           this.#state = 1;
           this.#protocol = String(data.protocol || "");
           this.#bare = Array.isArray(data.features) && data.features.includes("close-no-code");
@@ -310,12 +314,25 @@ export function installPage(win: PageWindow): void {
       }
       if (new TextEncoder().encode(why).length > 123) throw new DOMException("The close reason is too long.", "SyntaxError");
       if (this.#state >= 2) return;
+      const connecting = this.#state === 0;
       this.#state = 2;
       // With neither a code nor a reason the goodbye has no code, as a browser's. An editor's side that did not say it
       // takes that would drop the socket, and one cannot have said so while the socket is connecting: it is told 1000.
       const said = given === undefined && reason === undefined && this.#bare ? { type: "close" } : { type: "close", code: given ?? 1000, reason: why };
       // After what was sent before it.
       this.#sends = this.#sends.then(() => this.#port?.postMessage(said));
+      // A socket closed while it is connecting has failed, as a browser's: the page is told an error and a close
+      // with 1006 from a task, by the script itself and whatever the server does, and never that it is open. The
+      // goodbye above is for the editor's side, which lets the attempt go; its port is let go once the page is told.
+      // (With no service worker in charge there is no port, and the socket's own task tells the page.)
+      if (!connecting || !this.#port) return;
+      this.#gaveUp = true;
+      const turn = new MessageChannel();
+      turn.port1.onmessage = () => {
+        turn.port1.close();
+        this.#closed({ code: 1006, reason: "", clean: false });
+      };
+      turn.port2.postMessage(null);
     }
 
     /** The page is going away: say goodbye for it, as a browser would. */

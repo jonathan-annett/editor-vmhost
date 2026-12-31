@@ -198,6 +198,9 @@ const echo = (conn) => ({
  */
 export const behaviours = {
   "/echo": (conn) => echo(conn),
+  // As /echo, but the opening request is answered only after a while (`ms`, 300 if not said): for a client that
+  // does not wait for the answer. A client that has gone by then is not answered.
+  "/slow": (conn) => echo(conn),
   // Answers the client's goodbye with what it got before it: 4000 and the number of messages, and what they were.
   "/tally": (conn) => ({
     close: () => conn.close(4000 + conn.got.length, conn.got.join(",").slice(0, 120)),
@@ -325,17 +328,24 @@ export async function wsServer(pages = (req, res) => void res.writeHead(404).end
     if (refuse) return refuse(req, socket);
     const behave = behaviours[url.pathname];
     if (!behave) return socket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-    accept(req, socket, url.searchParams.get("pick"), url.searchParams.getAll("say"));
-    const on = {};
-    const conn = connection(socket, on);
-    conn.path = req.url;
-    conn.origin = req.headers.origin ?? null;
-    live.add(conn);
-    const end = () => {
-      live.delete(conn);
-      ended.push({ path: req.url, goodbye: conn.closeCode === undefined ? "none" : (conn.closeCode ?? "no code") });
+    const open = () => {
+      if (socket.destroyed) return;
+      accept(req, socket, url.searchParams.get("pick"), url.searchParams.getAll("say"));
+      const on = {};
+      const conn = connection(socket, on);
+      conn.path = req.url;
+      conn.origin = req.headers.origin ?? null;
+      live.add(conn);
+      const end = () => {
+        live.delete(conn);
+        ended.push({ path: req.url, goodbye: conn.closeCode === undefined ? "none" : (conn.closeCode ?? "no code") });
+      };
+      Object.assign(on, behave(conn, url.searchParams, req), { end });
     };
-    Object.assign(on, behave(conn, url.searchParams, req), { end });
+    if (url.pathname !== "/slow") return open();
+    // A client that ends its side while it waits has gone.
+    socket.on("end", () => socket.destroy());
+    setTimeout(open, Number(url.searchParams.get("ms") ?? 300));
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const port = server.address().port;

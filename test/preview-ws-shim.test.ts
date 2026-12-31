@@ -1575,23 +1575,155 @@ describe.each(PAGE_FORMS)("the page's WebSocket (%s)", (_form, form) => {
         expect(got.got).toEqual([{ type: "close", code: 1000, reason: "" }]);
       });
     });
-    it("can be closed while connecting: it is closing at once, is never opened, and ends as the editor says", async () => {
-      const p = pageAt();
-      const { socket, port } = socketOf(p);
-      const got = heard(port);
-      const seen = told(socket);
-      socket.close(3001, "changed my mind");
-      expect(socket.readyState).toBe(2);
-      expect(thrown(() => socket.send("x"))).toBeNull();
-      expect(await got.until(1)).toEqual([{ type: "close", code: 3001, reason: "changed my mind" }]);
-      // The editor may still open it (the connection was already being made): the page is not told.
-      port.postMessage({ type: "open", protocol: "chat" });
-      port.postMessage({ type: "message", data: "x" });
-      await settle();
-      expect([seen, socket.readyState, socket.protocol]).toEqual([[], 2, ""]);
-      port.postMessage({ type: "close", code: 1006, reason: "", clean: false });
-      await once(socket, "close");
-      expect(seen).toEqual(["error (state 3)", 'close 1006 "" false (state 3)']);
+    // A browser fails a socket that is closed while it is connecting: an error and a close with 1006, from a task,
+    // whatever the server does then. The script tells the page so itself, and says goodbye to the editor's side
+    // only so that the attempt is let go there.
+    describe("while the socket is connecting", () => {
+      const failed = ["error (state 3)", 'close 1006 "" false (state 3)'];
+
+      it("is closing at once, says goodbye to the editor's side, and tells the page an error and a close with 1006 by itself", async () => {
+        const p = pageAt();
+        const { socket, port } = socketOf(p);
+        const got = heard(port);
+        const seen = told(socket);
+        socket.close(3001, "changed my mind");
+        expect([socket.readyState, seen]).toEqual([2, []]);
+        expect(await got.until(1)).toEqual([{ type: "close", code: 3001, reason: "changed my mind" }]);
+        expect(checkSocketUp(got.got[0])).not.toBeNull();
+        // The editor's side has said nothing at all.
+        await once(socket, "close");
+        expect([seen, socket.readyState, socket.protocol]).toEqual([failed, 3, ""]);
+      });
+      it("says the goodbye in the first form of the message, with 1000 where no code was given", async () => {
+        const p = pageAt();
+        for (const [args, said] of [[[], { code: 1000, reason: "" }], [[undefined], { code: 1000, reason: "" }], [[1000], { code: 1000, reason: "" }], [[4999, "why"], { code: 4999, reason: "why" }], [["3000"], { code: 3000, reason: "" }], [[undefined, "why"], { code: 1000, reason: "why" }]] as const) {
+          const { socket, port } = socketOf(p);
+          const got = heard(port);
+          const seen = told(socket);
+          socket.close(...(args as unknown as [number, string]));
+          await once(socket, "close");
+          expect(got.got, JSON.stringify(args)).toEqual([{ type: "close", ...said }]);
+          expect(seen, JSON.stringify(args)).toEqual(failed);
+        }
+      });
+      it("gives the page nothing of what the editor's side says after it: not that the socket is open, not a message, not a close of its own", async () => {
+        const p = pageAt();
+        // What an editor's side from before says of such a socket (a clean close, once it has connected and said
+        // goodbye), what the one of now says, and anything else.
+        for (const close of [{ type: "close", code: 1000, reason: "", clean: true }, { type: "close", code: 1006, reason: "", clean: false }, { type: "close", code: 1006, reason: "", clean: false, error: false }, { type: "close", code: 4001, reason: "the server's", clean: true }]) {
+          for (const when of ["before the page is told", "after the page is told"]) {
+            const { socket, port } = socketOf(p);
+            const seen = told(socket);
+            socket.close();
+            const said = () => {
+              port.postMessage({ type: "open", protocol: "chat", features: ["close-no-code", "close-no-error"] });
+              port.postMessage({ type: "message", data: "x" });
+              port.postMessage(close);
+            };
+            if (when === "before the page is told") said();
+            await once(socket, "close");
+            if (when === "after the page is told") said();
+            await settle();
+            expect([seen, socket.readyState, socket.protocol], `${JSON.stringify(close)} ${when}`).toEqual([failed, 3, ""]);
+          }
+        }
+      });
+      it("tells the page from a task: not in close(), not on a promise, and a listener added after close() returned is told", async () => {
+        const p = pageAt();
+        const { socket } = socketOf(p);
+        const early: string[] = [];
+        socket.onerror = () => early.push("error");
+        socket.onclose = () => early.push("close");
+        socket.close();
+        expect(early).toEqual([]);
+        for (let i = 0; i < 10; i++) await Promise.resolve();
+        expect([early, socket.readyState]).toEqual([[], 2]);
+        const seen = told(socket);
+        await settle();
+        expect([seen, early]).toEqual([failed, ["error", "close"]]);
+      });
+      it("is told once, and says one goodbye, when close() is called again, and send() after it says nothing and throws nothing", async () => {
+        const p = pageAt();
+        const { socket, port } = socketOf(p);
+        const got = heard(port);
+        const seen = told(socket);
+        socket.close();
+        socket.close(3000, "again");
+        expect(thrown(() => socket.send("x"))).toBeNull();
+        expect(thrown(() => socket.close(1001))?.name).toBe("InvalidAccessError");
+        expect(socket.readyState).toBe(2);
+        await once(socket, "close");
+        socket.close(3000, "and again");
+        expect(thrown(() => socket.send("x"))).toBeNull();
+        await settle();
+        expect([seen, got.got]).toEqual([failed, [{ type: "close", code: 1000, reason: "" }]]);
+      });
+      it("goes on connecting when close() is given what it refuses, and is opened as the editor says", async () => {
+        const p = pageAt();
+        const { socket, port } = socketOf(p);
+        const got = heard(port);
+        const seen = told(socket);
+        expect(thrown(() => socket.close(1001))?.name).toBe("InvalidAccessError");
+        expect(thrown(() => socket.close(1000, "x".repeat(124)))?.name).toBe("SyntaxError");
+        expect(thrown(() => socket.close(Symbol("code") as never))).toBeInstanceOf(TypeError);
+        expect(socket.readyState).toBe(0);
+        port.postMessage({ type: "open", protocol: "chat" });
+        await once(socket, "open");
+        await settle();
+        expect([seen, got.got, socket.protocol]).toEqual([["open (state 1)"], [], "chat"]);
+      });
+      it("can be closed from a microtask after it was made, and from a listener of another socket", async () => {
+        const p = pageAt();
+        const first = socketOf(p);
+        const seen = told(first.socket);
+        await Promise.resolve();
+        first.socket.close();
+        const second = socketOf(p);
+        const then = told(second.socket);
+        first.socket.addEventListener("close", () => second.socket.close());
+        await once(second.socket, "close");
+        expect([seen, then]).toEqual([failed, failed]);
+      });
+      it("lets go of its port when the page is told, after the goodbye, and is not kept for the page's leaving", async () => {
+        const p = pageAt();
+        const { socket, port } = socketOf(p);
+        const got = heard(port);
+        const gone = new Promise((resolve) => port.addEventListener("close", resolve));
+        socket.close();
+        await once(socket, "close");
+        await gone;
+        expect(got.got).toEqual([{ type: "close", code: 1000, reason: "" }]);
+        expect(kept(p)).toEqual([]);
+      });
+      it("says no second goodbye for a page that goes away before it was told", async () => {
+        const p = pageAt();
+        const { socket, port } = socketOf(p);
+        const got = heard(port);
+        const seen = told(socket);
+        const gone = new Promise((resolve) => port.addEventListener("close", resolve));
+        socket.close(3000);
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(kept(p)).toEqual([socket]);
+        await gone;
+        await settle();
+        expect(got.got).toEqual([{ type: "close", code: 3000, reason: "" }]);
+        // The page that went away is told as it would have been.
+        expect(seen).toEqual(failed);
+      });
+      it("keeps nothing of a hundred sockets made and closed in a loop: each is told once, each says one goodbye", async () => {
+        const p = pageAt();
+        const all = Array.from({ length: 100 }, (_, i) => {
+          const s = socketOf(p, `/s${i}`);
+          const mine = { got: heard(s.port), seen: told(s.socket) };
+          s.socket.close();
+          return mine;
+        });
+        await settle(50);
+        expect(all.filter((s) => s.seen.join() === failed.join()).length).toBe(100);
+        expect(all.filter((s) => s.got.got.length === 1).length).toBe(100);
+        expect(kept(p)).toEqual([]);
+      });
     });
     it("gives no messages to a page once it has called close()", async () => {
       const p = pageAt();
@@ -1625,6 +1757,19 @@ describe.each(PAGE_FORMS)("the page's WebSocket (%s)", (_form, form) => {
       expect(socket.readyState).toBe(2);
       await once(socket, "close");
       expect(seen).toEqual(["error (state 3)", 'close 1006 "" false (state 3)']);
+    });
+    it("is told once when it is closed before it has failed, however close() is called", async () => {
+      const p = pageAt(undefined, false);
+      for (const args of [[], [1000], [3001, "why"]]) {
+        const socket = new p.WebSocket("/ws");
+        const seen = told(socket);
+        socket.close(...(args as []));
+        socket.close();
+        expect(thrown(() => socket.send("x"))).toBeNull();
+        await settle();
+        expect(seen, JSON.stringify(args)).toEqual(["error (state 3)", 'close 1006 "" false (state 3)']);
+      }
+      expect(p.posted).toEqual([]);
     });
     it("still refuses what is not valid, and still leaves other addresses to the browser's own", () => {
       const p = pageAt(undefined, false);

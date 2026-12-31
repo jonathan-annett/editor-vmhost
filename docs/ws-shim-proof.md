@@ -24,7 +24,8 @@ that extends it, a changed prototype; what `binaryType` takes and what it ignore
 state of the socket, and that bytes come as the kind it names when they are given to the page; every kind of data given to `send()`, and what it
 refuses in every state of the socket (nothing, what cannot be made text, memory that is
 shared or can change its size); `close()` and its arguments, and what it says to an editor's
-side that is older than the script; the handlers set by name
+side that is older than the script; a socket closed while it is connecting, which the script
+fails by itself, whatever the editor's side says then; the handlers set by name
 (`onmessage = f`): their place among the listeners, what is taken for one, what one gives
 back, and that a handler is no listener of the page's; what the script does with
 anything the other end of the port may say, also what the editor never says; when a close
@@ -42,7 +43,8 @@ the same server, and what the page saw must be the same: the events in order wit
 fields, the socket's state at each, what was thrown. Node's own WebSocket is not a
 browser's in a few places; there the scenario says what a browser's gives (`inNode`), and
 layer 3 holds that against Chrome. Also here: the editor's `PreviewHost` with its bound on
-sockets, a page that goes away, that no connection is left open at the server, and a script
+sockets, a socket closed while it is connecting in each order in which the editor's side can
+hear of it, a page that goes away, that no connection is left open at the server, and a script
 and an editor's side that are not of one version (below), among them the script of the
 first release that could be used, as it was served.
 
@@ -89,7 +91,6 @@ the editor's side (`host.ts`, `websocket.ts`).
 |---|---|---|---|---|
 | 1 | `send(x); close()` drops `x`: text, bytes, a Blob, several, also from the open handler. The page is told nothing | sends what was given to `send()` before its goodbye | the script | yes |
 | 2 | A class that extends `WebSocket`, used for an address that is not the box's, gets an object that is not of that class: its methods are missing. And any socket of the browser's own counts as `instanceof` such a class | an object of the page's class for any address | the script | yes |
-| 3 | `close()` while connecting: when the editor hears of it before it has the connection, it connects, says a proper goodbye, and the page is told a clean close with 1000 and no error. If the server is slow to answer, the page is told nothing until the handshake's 10 s are over | error, then close with 1006, at once | the editor's side | yes |
 | 7 | A goodbye from the server with a code that RFC 6455 lets no server send, other than 1005, 1006 and 1015 (below 1000, 1004, 1016 to 2999, 5000 and above): error, then close 1006 | Chrome takes any code but 1005, 1006 and 1015, and tells a clean close with it | the editor's side (`validWireCode`) | yes |
 
 ## Differences that are meant
@@ -112,7 +113,10 @@ Held as they are, by ordinary tests.
 
 What only the server can see, and no page: the `Origin` it is told is the box's own
 (`http://localhost:<port>`), not the preview's; no cookies and no compression are offered;
-a page that goes away says goodbye with 1000, where a browser says 1001; a server that
+a page that goes away says goodbye with 1000, where a browser says 1001; a socket the page
+closed while it was connecting, when the server had already answered the opening request, is
+said goodbye to with the page's code (1000 if it gave none) and ended without waiting for the
+answer (what a browser's own lets a server see of such a socket is not held here); a server that
 breaks the protocol is told so in the editor's goodbye (1002 or 1007, and the editor's
 words for what was wrong), where the page is told only an error and close 1006, as by a
 browser.
@@ -126,7 +130,7 @@ what it tells, in the check and, where the check cannot reach, by hand:
 | How a connection ends, not clean | A page is told |
 |---|---|
 | It could not be made: nothing listens, the server answers with something that is no WebSocket's, or wrongly, or not in time; or its answer does not name exactly one of the subprotocols the page offered (none, when none was offered) | error, close 1006 |
-| The page's `close()` before it was open | error, close 1006 (but for fault 3) |
+| The page's `close()` before it was open | error, close 1006 |
 | The server broke the protocol, also after the page's goodbye; a goodbye with a code that is never sent | error, close 1006 |
 | It was open, and the server ended it with no goodbye: at once, after messages, at a message of the page's, in the middle of a frame or of a message in pieces, or by resetting it | close 1006, no error |
 | It was open, the page said goodbye, and the server ended it with no goodbye of its own, or never answered | close 1006, no error |
@@ -140,6 +144,18 @@ the sockets of a preview the editor lets go.
 
 The editor's WebSocket client knows which it was (`failed`, to `onClose` in `websocket.ts`),
 and the editor's side tells the script on the close message (below).
+
+One of these the script tells by itself: the page's `close()` while the socket is connecting.
+The socket is closing at once, and from a task the page is told an error and a close with
+1006, whatever the server does and whenever: nothing the editor's side says of that socket
+afterwards reaches the page, not that it is open, not a message, not a close. The goodbye the
+script still says on the socket's port is for the editor's side, which takes a goodbye that
+comes before it has told the page the socket is open to mean that the page gave the attempt
+up. It lets it go at once, and the socket no longer counts against `MAX_SOCKETS`: a
+connection that is not there yet is closed when it arrives, with nothing spoken on it, and an
+opening request that is not answered yet is cut off, with no goodbye. When the editor's side
+has already said that the socket is open (its message and the page's `close()` crossed), the
+goodbye is one like any other and is said to the server; the page was told by the script.
 
 ## A script and an editor's side that are not of one version
 
@@ -158,6 +174,7 @@ nothing.
 |---|---|---|
 | A goodbye with neither code nor reason, for `close()` with no code (`close-no-code`) | says 1000 for `close()`, as it always did: taken as before | is told of no such feature, and says 1000 as an older script does |
 | `error: false` on the editor's close message, when the close is not clean and there is no error to tell the page: the connection was open and just ended (`close-no-error`) | does not look at it, and tells an error before every close that is not clean, as it always did | is told only whether the close was clean, and tells an error before every close that is not clean, as an older script does |
+| A socket closed while it is connecting has failed: the script tells the page so by itself, and the editor's side gives the attempt up. No message was added for it | waits to be told, and is told at once a close that is not clean: an error and close 1006, as by a browser. (An older editor's side connects, says a proper goodbye and tells it a clean close with 1000, or nothing until the handshake's 10 s are over.) Only when the editor's side had already said that the socket is open is it told a clean close with the page's code, as it always was | tells the page at once, and gives it nothing of what the older editor's side says later (a clean close with 1000, once it has connected and said its goodbye). The older editor's side lets the attempt go when it hears that the script has let go of the socket's port, which Chrome tells it; where a browser does not tell, the attempt holds one of the 32 places until it is over, at most the handshake's 10 s |
 
 The second needs no asking: it travels on the editor's own message, the script takes
 nothing but `false` for it, and only for a socket the page was told is open, and a close
@@ -173,7 +190,9 @@ script is there itself: the file of release v0.1.1 as it was served
 against the editor's side of now and a real server. It connects, sends and hears text and
 bytes, closes with a code and with none (the server and the page are told 1000), is told of
 a server's goodbye, and of a connection that just ends with an error and close 1006: each
-as that release did. The suite is not run against it: it has the faults put right since.
+as that release did. One thing it is told otherwise than that release was, and as a browser
+tells it: a socket its page closes while connecting is an error and a close with 1006, at
+once. The suite is not run against it: it has the faults put right since.
 
 ## What cannot be matched
 

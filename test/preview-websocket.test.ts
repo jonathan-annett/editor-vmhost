@@ -627,19 +627,88 @@ describe("serving a page's socket", () => {
   });
 
   it("tells a page an error and 1006, and never that it is open, when the server chose none of the subprotocols offered", async () => {
-    for (const closedFirst of [false, true]) {
-      const server = fakeServer();
+    const server = fakeServer();
+    const out = collect();
+    let done = 0;
+    serveSocket({ port: 3000, path: "/", protocols: ["chat"] }, async () => server.stream, out.push, () => done++);
+    await server.handshake();
+    expect(await out.until(1)).toEqual([{ type: "close", code: 1006, reason: "", clean: false }]);
+    expect("error" in out.down[0]!).toBe(false);
+    expect(await server.frame()).toBe(null);
+    expect(done).toBe(1);
+  });
+
+  // A goodbye that comes before the page was told the socket is open means the page gave the attempt up, as a
+  // browser's close() while connecting fails the connection. There is no WebSocket yet to say a goodbye on.
+  describe("a page that says goodbye before its socket is open", () => {
+    const failed = { type: "close", code: 1006, reason: "", clean: false };
+    const goodbyes = [{ type: "close", code: 1000, reason: "" }, { type: "close", code: 3001, reason: "why" }, { type: "close" }];
+    /** A connection that notes what is written on it, and whether it was closed. */
+    const noting = () => {
+      const written: Uint8Array[] = [];
+      const stream = { closed: false, readable: new ReadableStream<Uint8Array>(), writable: new WritableStream<Uint8Array>({ write: (chunk) => void written.push(chunk) }), close: () => void (stream.closed = true) };
+      return { stream, written };
+    };
+
+    it("is told at once that the socket failed, and its place is given back, when the connection is not there yet", () => {
+      for (const goodbye of goodbyes) {
+        const out = collect();
+        let done = 0;
+        const served = serveSocket({ port: 3000, path: "/", protocols: [] }, () => new Promise<ByteDuplex>(() => {}), out.push, () => done++);
+        served.up(goodbye);
+        expect([out.down, done], JSON.stringify(goodbye)).toEqual([[failed], 1]);
+        // What an older script takes for a failure: a close that is not clean, and nothing said of an error.
+        expect("error" in out.down[0]!).toBe(false);
+        // Nothing more is told, whatever comes after.
+        served.up(goodbye);
+        served.up({ type: "send", data: "late" });
+        served.drop();
+        expect([out.down.length, done]).toEqual([1, 1]);
+      }
+    });
+    it("closes the connection when it arrives, with nothing spoken on it", async () => {
       const out = collect();
-      let done = 0;
-      const served = serveSocket({ port: 3000, path: "/", protocols: ["chat"] }, async () => server.stream, out.push, () => done++);
-      // A page that closed while connecting is told the same: there is no connection to say its goodbye on.
-      if (closedFirst) served.up({ type: "close", code: 1000, reason: "" });
-      await server.handshake();
-      expect(await out.until(1), String(closedFirst)).toEqual([{ type: "close", code: 1006, reason: "", clean: false }]);
-      expect("error" in out.down[0]!).toBe(false);
-      expect(await server.frame()).toBe(null);
-      expect(done).toBe(1);
-    }
+      const { stream, written } = noting();
+      let give!: (s: ByteDuplex) => void;
+      const served = serveSocket({ port: 3000, path: "/", protocols: [] }, () => new Promise<ByteDuplex>((r) => (give = r)), out.push, () => {});
+      served.up({ type: "close" });
+      give(stream);
+      await new Promise((r) => setTimeout(r, 5));
+      expect([stream.closed, written, out.down]).toEqual([true, [], [failed]]);
+    });
+    it("cuts the handshake off when the server was asked and has not answered, with no goodbye", async () => {
+      for (const goodbye of goodbyes) {
+        let asked!: () => void;
+        const head = new Promise<void>((r) => (asked = r));
+        const server = fakeServer({ answer: () => (asked(), new Promise<string>(() => {})) });
+        const out = collect();
+        let done = 0;
+        const served = serveSocket({ port: 3000, path: "/", protocols: [] }, async () => server.stream, out.push, () => done++);
+        void server.handshake();
+        await head;
+        served.up(goodbye);
+        expect([out.down, done], JSON.stringify(goodbye)).toEqual([[failed], 1]);
+        expect("error" in out.down[0]!).toBe(false);
+        // The connection is ended, and no frame was written on it.
+        expect(await server.frame()).toBeNull();
+        await vi.waitFor(() => expect(server.stream.closed).toBe(true));
+      }
+    });
+    it("says a proper goodbye, with the page's code or with none, once the page was told that the socket is open", async () => {
+      for (const [goodbye, bytes] of [[{ type: "close", code: 3001, reason: "why" }, [0x0b, 0xb9, 0x77, 0x68, 0x79]], [{ type: "close" }, []]] as const) {
+        const server = fakeServer();
+        const out = collect();
+        const served = serveSocket({ port: 3000, path: "/", protocols: [] }, async () => server.stream, out.push, () => {});
+        await server.handshake();
+        await out.until(1);
+        // The page's script may have closed the socket before it heard of that: to this side it is open.
+        served.up(goodbye);
+        const bye = (await server.frame())!;
+        expect([bye.opcode, ...bye.payload]).toEqual([8, ...bytes]);
+        server.send(serverFrame(0x88, bye.payload));
+        expect((await out.until(2))[1]).toMatchObject({ type: "close", clean: true });
+      }
+    });
   });
 
   it("drops a page that sends what a WebSocket could not", async () => {
@@ -804,16 +873,12 @@ describe("serving a page's socket", () => {
       }
     });
 
-    it("says a goodbye with no code that came while connecting once the socket is open, with no code", async () => {
-      const server = fakeServer();
+    it("gives up a socket whose goodbye with no code came while connecting, as one with a code", async () => {
       const out = collect();
-      let give!: (s: ByteDuplex) => void;
-      const served = serveSocket({ port: 3000, path: "/", protocols: [] }, () => new Promise<ByteDuplex>((r) => (give = r)), out.push, () => {});
+      let done = 0;
+      const served = serveSocket({ port: 3000, path: "/", protocols: [] }, () => new Promise<ByteDuplex>(() => {}), out.push, () => done++);
       served.up({ type: "close" });
-      give(server.stream);
-      await server.handshake();
-      const bye = (await server.frame())!;
-      expect([bye.opcode, ...bye.payload]).toEqual([8]);
+      expect([out.down, done]).toEqual([[{ type: "close", code: 1006, reason: "", clean: false }], 1]);
     });
 
     it("still drops a page that sends a goodbye a WebSocket could not", async () => {
@@ -918,15 +983,19 @@ describe("serving a page's socket", () => {
       expect(close).toEqual({ type: "close", code: 1009, reason: "message too big", clean: false });
       expect("error" in close).toBe(false);
     });
-    it("says nothing of an error when a page that closed while connecting is given up with the handshake", async () => {
+    it("says nothing of an error when a page that closed while connecting is given up, before the connection is there or in the handshake", async () => {
       vi.useFakeTimers();
-      const down: SocketDown[] = [];
-      const silent: ByteDuplex = { readable: new ReadableStream<Uint8Array>(), writable: new WritableStream<Uint8Array>() };
-      const served = serveSocket({ port: 3000, path: "/", protocols: [] }, async () => silent, (m) => void down.push(m), () => {});
-      served.up({ type: "close", code: 1000, reason: "" });
-      await vi.advanceTimersByTimeAsync(10100);
-      expect(down).toEqual([anError]);
-      expect("error" in down[0]!).toBe(false);
+      for (const when of ["before the connection", "in the handshake"]) {
+        const down: SocketDown[] = [];
+        const silent: ByteDuplex = { readable: new ReadableStream<Uint8Array>(), writable: new WritableStream<Uint8Array>() };
+        const served = serveSocket({ port: 3000, path: "/", protocols: [] }, async () => silent, (m) => void down.push(m), () => {});
+        if (when === "in the handshake") await vi.advanceTimersByTimeAsync(100);
+        served.up({ type: "close", code: 1000, reason: "" });
+        expect(down, when).toEqual([anError]);
+        expect("error" in down[0]!).toBe(false);
+        await vi.advanceTimersByTimeAsync(10100);
+        expect(down.length).toBe(1);
+      }
     });
   });
 
