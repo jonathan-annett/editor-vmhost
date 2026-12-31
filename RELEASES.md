@@ -28,6 +28,7 @@ An editor takes a release that has the mark for what it uses.
 | Release | Date | Changes the surface | Proven for aceedit | Proven for jzed |
 |---|---|---|---|---|
 | v0.1.0 | 2026-12-31 | (the first) | **not usable** | **not usable** |
+| v0.1.1 | 2026-12-31 | no (the first usable one) | running there since 2026-12-31; not yet marked proven | not yet |
 
 **v0.1.0 cannot be installed. Do not pin it.** It was tagged on `main`, which has no built
 files, at a commit where `SURFACE.json` was not valid JSON. A tag is never moved, so it
