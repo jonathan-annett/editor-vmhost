@@ -1,0 +1,5 @@
+# Web pages that may use the relay. One origin per line, exactly as a browser sends it:
+# scheme and host in lower case, no path, no trailing slash, no default port.
+# Copy this file to allowed-origins.txt, put your own editor's address in it, and restart the relay.
+
+https://editor.example

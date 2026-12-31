@@ -104,6 +104,24 @@ They were learnt in the editor this came from. Do not weaken one without the own
   a commit on the local branch `release` (`main`'s tree plus `dist/`), and prints the two
   commands that publish it. **Those two commands are the owner's to run.**
 
+## The relay
+
+`relay/` is a Wisp relay in Go (standard library only: keep it so, a relay with nothing to
+download is the point). It is not in the package's `files`, so no editor installs it, and
+it is not in the surface.
+
+- `cd relay && go test -race ./...` (needs Go; `npm test` does not run it).
+- **What it refuses is the point of it**: a page not listed, a host not listed exactly,
+  any port but 443, UDP, an address in place of a name, a listed name that resolves to a
+  private network; and a name that is not listed is never looked up. A change that widens
+  any of these takes the owner's word, like a change to what the proxy fetches.
+- **Its two lists are the operator's and are never here**: `relay/.gitignore` leaves
+  `allowed-origins.txt` and `allowed-hosts.txt` out. The example of the pages' list names
+  only `.example` sites, and a test holds that: which pages use a relay is someone's
+  deployment. The example of the hosts' list names public services a Linux for programming
+  needs (the owner's word, 31 December 2026: nothing about them is anyone's deployment);
+  never a host that is someone's own.
+
 ## Not here yet
 
 The preview as parts for an editor with its own service worker, the proxy as a service on another origin, and in the demo's check: WebSockets in the preview,
