@@ -55,52 +55,15 @@ const support = join(root, "test/support");
  */
 export const KNOWN_SHAPE = {
   "the class": {
-    // The class has another name, and its constants can be changed.
-    name: ["string WebSocket, not writable, not enumerable, configurable", "string PreviewWebSocket, not writable, not enumerable, configurable"],
-    CONNECTING: ["number 0, not writable, enumerable, not configurable", "number 0, writable, enumerable, configurable"],
-    OPEN: ["number 1, not writable, enumerable, not configurable", "number 1, writable, enumerable, configurable"],
-    CLOSING: ["number 2, not writable, enumerable, not configurable", "number 2, writable, enumerable, configurable"],
-    CLOSED: ["number 3, not writable, enumerable, not configurable", "number 3, writable, enumerable, configurable"],
-    // How it counts the browser's own sockets as its own.
+    // How it counts the browser's own sockets, which it gives for an address that is not the box's, as its own.
     "Symbol(Symbol.hasInstance)": [undefined, "function of 1, writable, not enumerable, configurable"],
   },
-  "the prototype": {
-    // What a class makes is not enumerable, so for … in a socket shows nothing.
-    url: ["accessor (get), enumerable, configurable", "accessor (get), not enumerable, configurable"],
-    readyState: ["accessor (get), enumerable, configurable", "accessor (get), not enumerable, configurable"],
-    bufferedAmount: ["accessor (get), enumerable, configurable", "accessor (get), not enumerable, configurable"],
-    extensions: ["accessor (get), enumerable, configurable", "accessor (get), not enumerable, configurable"],
-    protocol: ["accessor (get), enumerable, configurable", "accessor (get), not enumerable, configurable"],
-    onopen: ["accessor (get, set), enumerable, configurable", "accessor (get, set), not enumerable, configurable"],
-    onerror: ["accessor (get, set), enumerable, configurable", "accessor (get, set), not enumerable, configurable"],
-    onclose: ["accessor (get, set), enumerable, configurable", "accessor (get, set), not enumerable, configurable"],
-    onmessage: ["accessor (get, set), enumerable, configurable", "accessor (get, set), not enumerable, configurable"],
-    send: ["function of 1, writable, enumerable, configurable", "function of 1, writable, not enumerable, configurable"],
-    close: ["function of 0, writable, enumerable, configurable", "function of 2, writable, not enumerable, configurable"],
-    // binaryType is a property of each socket, not of the prototype.
-    binaryType: ["accessor (get, set), enumerable, configurable", undefined],
-    // The constants are read through the prototype, not kept on it.
-    CONNECTING: ["number 0, not writable, enumerable, not configurable", "accessor (get), not enumerable, configurable"],
-    OPEN: ["number 1, not writable, enumerable, not configurable", "accessor (get), not enumerable, configurable"],
-    CLOSING: ["number 2, not writable, enumerable, not configurable", "accessor (get), not enumerable, configurable"],
-    CLOSED: ["number 3, not writable, enumerable, not configurable", "accessor (get), not enumerable, configurable"],
-    // A method of the script's own, which a page can see and call.
-    _leave: [undefined, "function of 0, writable, not enumerable, configurable"],
-    // A socket says it is an EventTarget when asked what it is.
-    "Symbol(Symbol.toStringTag)": ["string WebSocket, not writable, not enumerable, configurable", undefined],
-  },
-  "a socket": {
-    binaryType: [undefined, "string blob, writable, enumerable, configurable"],
-  },
+  // Nothing: attributes, constants and methods are as the browser's own, and a socket has nothing of its own.
+  "the prototype": {},
+  "a socket": {},
   "in general": {
+    // A script cannot make a function whose text is "native code".
     "the class as text is the browser's own": [true, false],
-    "a socket's chain": ["WebSocket > EventTarget > Object", "PreviewWebSocket > EventTarget > Object"],
-    "a socket as text": ["[object WebSocket]", "[object EventTarget]"],
-    "the prototype as text": ["[object WebSocket]", "[object EventTarget]"],
-    "for … in a socket": [
-      "url readyState bufferedAmount onopen onerror onclose extensions protocol onmessage binaryType CONNECTING OPEN CLOSING CLOSED close send addEventListener dispatchEvent removeEventListener when",
-      "binaryType addEventListener dispatchEvent removeEventListener when",
-    ],
   },
 };
 
@@ -298,7 +261,7 @@ async function main() {
     await step("the page in the preview has the script as it is served, by the preview's own service worker; the page by itself has not", async () => {
       assert.equal(previewPage.url(), address);
       assert.deepEqual(await ownPage.evaluate(() => [window.__ws.shim, WebSocket.name, !!navigator.serviceWorker.controller]), [false, "WebSocket", false]);
-      assert.deepEqual(await previewPage.evaluate(() => [window.__ws.shim, WebSocket.name, new URL(navigator.serviceWorker.controller.scriptURL).pathname, document.querySelector("script").getAttribute("src")]), [true, "PreviewWebSocket", "/vm/__sw.js", "/vm/__ws.js"]);
+      assert.deepEqual(await previewPage.evaluate(() => [window.__ws.shim, WebSocket.name, new URL(navigator.serviceWorker.controller.scriptURL).pathname, document.querySelector("script").getAttribute("src")]), [true, "WebSocket", "/vm/__sw.js", "/vm/__ws.js"]);
       const served = await previewPage.evaluate(async () => (await fetch("/vm/__ws.js")).text());
       assert.equal(served, readFileSync(join(root, "static/vm/__ws.js"), "utf8"));
       return (await browser.version()).replace("HeadlessChrome", "Chrome");
@@ -341,7 +304,7 @@ async function main() {
       });
 
       await step("a worker of the page, and a frame it made with no address, have the browser's own WebSocket: the script is put into pages only", async () => {
-        assert.deepEqual(await previewPage.evaluate(() => window.__ws.elsewhere()), { "in the page": "PreviewWebSocket", "in a worker": "WebSocket", "in a frame with no address": "WebSocket" });
+        assert.deepEqual(await previewPage.evaluate(() => window.__ws.elsewhere()), { "in the page": "the preview's", "in a worker": "the browser's own", "in a frame with no address": "the browser's own" });
       });
 
       await step("a page that goes away says goodbye for its sockets (with 1000, where the browser's own says 1001)", async () => {

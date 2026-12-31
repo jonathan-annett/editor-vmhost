@@ -89,7 +89,6 @@ the editor's side (`host.ts`, `websocket.ts`).
 | 9 | `binaryType` keeps any value put there (`"nodebuffer"`), and then gives Blobs | ignores a value it does not know | the script | yes |
 | 10 | What a browser refuses and the script takes: an address with a fragment (dropped, and connected); no address at all (connects to `undefined` beside the page); `send()` with nothing (sends `"undefined"`); a view of shared memory given to `send()` (nothing sent, nothing thrown) | SyntaxError; TypeError; TypeError; TypeError | the script | yes |
 | 11 | What a browser takes and the script refuses: subprotocols that are a number, `null` (TypeError; a browser takes their text), an object (TypeError; a browser: SyntaxError); `close("3001")`, `close(3000.4)` (InvalidAccessError) | converts first | the script | yes |
-| 12 | To a script that examines it: a socket says `[object EventTarget]`, the class is named `PreviewWebSocket`; none of its properties is enumerable (`for … in` shows nothing of `url`, `send`, `onopen` …); `WebSocket.OPEN` and the other constants on the class can be changed; `binaryType` is a property of each socket; `close.length` is 2; the script's own `_leave()` is there for a page to call | `[object WebSocket]`, `WebSocket`, enumerable, constant, on the prototype, 0, no such method | the script | yes |
 
 ## Differences that are meant
 
@@ -106,6 +105,7 @@ Held as they are, by ordinary tests.
 | `extensions` is always `""` | the editor's client offers none (no compression), and refuses a server that uses one |
 | `close(undefined, "why")` sends 1000 and the reason. Chrome throws InvalidAccessError | the standard does not say; Node's own does as the script |
 | A socket whose port the editor's side lets go with no goodbye stays open and is told nothing | the editor always says goodbye first |
+| The class has a `Symbol.hasInstance` of its own, which a browser's has not | a socket of the browser's own, given for an address that is not the box's, is to be `instanceof WebSocket` too; fault 2 is what it does to a class that extends `WebSocket` |
 
 What only the server can see, and no page: the `Origin` it is told is the box's own
 (`http://localhost:<port>`), not the preview's; no cookies and no compression are offered;
@@ -117,7 +117,11 @@ a page that goes away says goodbye with 1000, where a browser says 1001.
 - What a listener left waiting on a promise runs after the last listener of that event,
   not before the next: a browser calls the listeners of its own events from outside any
   script, and a script cannot.
-- The class as text (`Function.prototype.toString`) is not "native code".
+- The class as text (`Function.prototype.toString`) is not "native code", nor is any of its
+  methods. What else the check compares of the class, its prototype and a socket is as
+  Chrome's own (how every property is defined, the class's name, what a socket says it is,
+  what `for … in` shows and in which order), but for the class's `Symbol.hasInstance`, which
+  is meant.
 
 ## What this does not show
 

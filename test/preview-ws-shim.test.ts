@@ -1,6 +1,6 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { checkSocket, checkSocketUp } from "../src/preview/protocol";
-import { heard, page, PAGE_FORMS, settle, StandInNative, type Posted, type ShimSocket } from "./support/page-forms";
+import { heard, page, PAGE_FORMS, settle, StandInNative, type Posted } from "./support/page-forms";
 
 // The page's WebSocket by itself (docs/ws-shim-proof.md): the script that is
 // put into every page of the box, with the editor's end of each socket's
@@ -20,6 +20,21 @@ import { heard, page, PAGE_FORMS, settle, StandInNative, type Posted, type ShimS
 // the run when the fault is put right, so that the mark comes off.
 // SHOW_FAULTS=1 runs them as ordinary tests, to see each one fail.
 const fault = process.env.SHOW_FAULTS ? it : it.fails;
+
+/** The page's end of every port, by the editor's end: the script keeps it to itself, so it is noted as it is made. */
+const pageEnds = new WeakMap<MessagePort, MessagePort>();
+const RealChannel = globalThis.MessageChannel;
+beforeAll(() => {
+  globalThis.MessageChannel = class extends RealChannel {
+    constructor() {
+      super();
+      pageEnds.set(this.port2, this.port1);
+    }
+  };
+});
+afterAll(() => {
+  globalThis.MessageChannel = RealChannel;
+});
 
 const enc = (text: string) => new TextEncoder().encode(text);
 const once = (socket: EventTarget, type: string) => new Promise<Event>((resolve) => socket.addEventListener(type, resolve, { once: true }));
@@ -43,8 +58,11 @@ const thrown = (fn: () => unknown) => {
 
 describe.each(PAGE_FORMS)("the page's WebSocket (%s)", (_form, form) => {
   const ports: MessagePort[] = [];
+  /** Every socket made here, with the editor's end of its port. */
+  const made: { socket: WebSocket; port: MessagePort }[] = [];
   afterEach(() => {
     for (const port of ports.splice(0)) port.close();
+    made.length = 0;
   });
   const pageAt = (at?: string, controlled = true) => page(form, { at, controller: controlled ? undefined : null });
   /** A socket of the page, with the editor's end of its port. */
@@ -52,6 +70,7 @@ describe.each(PAGE_FORMS)("the page's WebSocket (%s)", (_form, form) => {
     const socket = new p.WebSocket(url, protocols);
     const { message, port } = p.posted.at(-1) as Posted;
     ports.push(port);
+    made.push({ socket, port });
     return { socket, message, port };
   }
   /** A socket the editor has opened. */
@@ -62,17 +81,24 @@ describe.each(PAGE_FORMS)("the page's WebSocket (%s)", (_form, form) => {
     await open;
     return s;
   }
-  /** The sockets the script still keeps for the page's leaving: those it says goodbye for then. */
-  function kept(p: ReturnType<typeof pageAt>): ShimSocket[] {
-    const left: ShimSocket[] = [];
-    const real = p.WebSocket.prototype._leave!;
-    p.WebSocket.prototype._leave = function (this: ShimSocket) {
+  /**
+   * The sockets the script still keeps for the page's leaving: those whose port it lets go of then, in that order.
+   * A page has no way to ask, so it is seen at the ports. (A port made by other means than `socketOf` stands for
+   * its socket.)
+   */
+  function kept(p: ReturnType<typeof pageAt>): unknown[] {
+    const left: MessagePort[] = [];
+    const real = MessagePort.prototype.close;
+    MessagePort.prototype.close = function (this: MessagePort) {
       left.push(this);
       return real.call(this);
     };
-    p.listeners.get("pagehide")!({} as never);
-    p.WebSocket.prototype._leave = real;
-    return left;
+    try {
+      p.listeners.get("pagehide")!({} as never);
+    } finally {
+      MessagePort.prototype.close = real;
+    }
+    return left.map((port) => made.find((m) => pageEnds.get(m.port) === port)?.socket ?? port);
   }
 
   describe("which addresses it takes, and what it asks the editor for", () => {
@@ -282,28 +308,70 @@ describe.each(PAGE_FORMS)("the page's WebSocket (%s)", (_form, form) => {
       class Chat extends p.WebSocket {}
       expect(new StandInNative("", []) instanceof Chat).toBe(false);
     });
-    // To a script that asks what it is (Object.prototype.toString), a socket of the page's says "[object EventTarget]"
-    // and its class is named PreviewWebSocket; a browser's own says "[object WebSocket]" and WebSocket. It breaks code
-    // that tells a WebSocket by that text or name (some libraries that pass sockets about, and logs).
-    fault('says "[object WebSocket]" when asked what it is, and its class is named WebSocket', () => {
+    // Code that tells a WebSocket by that text or name (some libraries that pass sockets about, and logs) finds one.
+    it('says "[object WebSocket]" when asked what it is, and its class is named WebSocket', () => {
       const p = pageAt();
-      expect([Object.prototype.toString.call(socketOf(p).socket), p.WebSocket.name]).toEqual(["[object WebSocket]", "WebSocket"]);
+      const { socket } = socketOf(p);
+      expect([Object.prototype.toString.call(socket), Object.prototype.toString.call(p.WebSocket.prototype), p.WebSocket.name, socket.constructor.name]).toEqual(["[object WebSocket]", "[object WebSocket]", "WebSocket", "WebSocket"]);
+      expect(Object.getOwnPropertyDescriptor(p.WebSocket, "name")).toEqual({ value: "WebSocket", writable: false, enumerable: false, configurable: true });
+      expect(Object.getOwnPropertyDescriptor(p.WebSocket.prototype, Symbol.toStringTag)).toEqual({ value: "WebSocket", writable: false, enumerable: false, configurable: true });
+      // A page's class that extends it has its own name, and its sockets say the same.
+      class Chat extends p.WebSocket {}
+      const chat = new Chat("/chat");
+      ports.push(p.posted.at(-1)!.port);
+      expect([Chat.name, Object.prototype.toString.call(chat)]).toEqual(["Chat", "[object WebSocket]"]);
     });
-    // What a class makes is not enumerable: `for (key in socket)` and Object.keys(WebSocket.prototype) show none of
-    // url, readyState, send, close, onopen …, where a browser's own shows them all. It breaks code that copies or
-    // wraps a socket by going through its properties (some mocks and proxies do).
-    fault("shows its properties to a script that goes through them, as a browser's own does", () => {
+    // Code that copies or wraps a socket by going through its properties (some mocks and proxies do) finds them all,
+    // in the order a browser has them.
+    it("shows its properties to a script that goes through them, as a browser's own does", () => {
       const p = pageAt();
+      const names = ["url", "readyState", "bufferedAmount", "onopen", "onerror", "onclose", "extensions", "protocol", "onmessage", "binaryType", "CONNECTING", "OPEN", "CLOSING", "CLOSED", "close", "send"];
+      const { socket } = socketOf(p);
       const shown: string[] = [];
-      for (const key in socketOf(p).socket) shown.push(key);
-      expect(shown).toEqual(expect.arrayContaining(["url", "readyState", "bufferedAmount", "extensions", "protocol", "binaryType", "onopen", "onmessage", "onerror", "onclose", "send", "close", "CONNECTING", "OPEN", "CLOSING", "CLOSED"]));
+      for (const key in socket) shown.push(key);
+      expect(shown.slice(0, names.length)).toEqual(names);
+      expect(Object.keys(p.WebSocket.prototype)).toEqual(names);
+      // All of it is the prototype's: a socket has nothing of its own.
+      expect(Object.getOwnPropertyNames(socket)).toEqual([]);
     });
-    // The script's own method for a page that leaves is on the prototype, where a page can see and call it
-    // (socket._leave()): calling it ends the socket for the editor without the page being told. A browser's own
-    // WebSocket has no such thing.
-    fault("has nothing of its own that a page can call", () => {
+    it("has its attributes as accessors and its methods as functions on the prototype, as Web IDL makes them", () => {
       const p = pageAt();
-      expect(Object.getOwnPropertyNames(p.WebSocket.prototype).filter((name) => !["constructor", "url", "readyState", "bufferedAmount", "extensions", "protocol", "binaryType", "onopen", "onmessage", "onerror", "onclose", "send", "close", "CONNECTING", "OPEN", "CLOSING", "CLOSED"].includes(name))).toEqual([]);
+      const of = (name: string) => Object.getOwnPropertyDescriptor(p.WebSocket.prototype, name)!;
+      for (const name of ["url", "readyState", "bufferedAmount", "extensions", "protocol"]) expect([name, typeof of(name).get, of(name).set, of(name).enumerable, of(name).configurable]).toEqual([name, "function", undefined, true, true]);
+      for (const name of ["onopen", "onerror", "onclose", "onmessage", "binaryType"]) expect([name, typeof of(name).get, typeof of(name).set, of(name).enumerable, of(name).configurable]).toEqual([name, "function", "function", true, true]);
+      for (const [name, length] of [["send", 1], ["close", 0]] as const) expect([name, typeof of(name).value, (of(name).value as () => void).length, of(name).writable, of(name).enumerable, of(name).configurable]).toEqual([name, "function", length, true, true, true]);
+      expect([p.WebSocket.length, Object.getOwnPropertyDescriptor(p.WebSocket, "prototype")]).toEqual([1, { value: p.WebSocket.prototype, writable: false, enumerable: false, configurable: false }]);
+      expect(Object.getOwnPropertyDescriptor(p.WebSocket.prototype, "constructor")).toEqual({ value: p.WebSocket, writable: true, enumerable: false, configurable: true });
+    });
+    it("has the four states fixed on the class and on its prototype: they can be neither changed nor taken away", () => {
+      const p = pageAt();
+      for (const where of [p.WebSocket, p.WebSocket.prototype] as unknown as Record<string, unknown>[]) {
+        for (const [name, value] of [["CONNECTING", 0], ["OPEN", 1], ["CLOSING", 2], ["CLOSED", 3]] as const) {
+          expect(Object.getOwnPropertyDescriptor(where, name), name).toEqual({ value, writable: false, enumerable: true, configurable: false });
+          expect(thrown(() => (where[name] = 7)), name).toBeInstanceOf(TypeError);
+          expect(thrown(() => delete where[name]), name).toBeInstanceOf(TypeError);
+          expect(thrown(() => Object.defineProperty(where, name, { value: 7 })), name).toBeInstanceOf(TypeError);
+          expect(where[name], name).toBe(value);
+        }
+      }
+      expect(Object.keys(p.WebSocket)).toEqual(["CONNECTING", "OPEN", "CLOSING", "CLOSED"]);
+    });
+    it("keeps binaryType for each socket by itself, and asked of something that is no socket it throws", () => {
+      const p = pageAt();
+      const [a, b] = [socketOf(p).socket, socketOf(p).socket];
+      a.binaryType = "arraybuffer";
+      expect([a.binaryType, b.binaryType]).toEqual(["arraybuffer", "blob"]);
+      const { get, set } = Object.getOwnPropertyDescriptor(p.WebSocket.prototype, "binaryType")!;
+      expect([get!.call(a), thrown(() => get!.call({})), thrown(() => set!.call({}, "blob")), thrown(() => p.WebSocket.prototype.binaryType)].map((x) => (x instanceof TypeError ? "TypeError" : x))).toEqual(["arraybuffer", "TypeError", "TypeError", "TypeError"]);
+    });
+    // The goodbye for a page that leaves is the script's alone: a page that could call it would end a socket for the
+    // editor without being told.
+    it("has nothing of its own that a page can call", () => {
+      const p = pageAt();
+      const { socket } = socketOf(p);
+      expect(Reflect.ownKeys(p.WebSocket.prototype).filter((name) => !["constructor", "url", "readyState", "bufferedAmount", "extensions", "protocol", "binaryType", "onopen", "onmessage", "onerror", "onclose", "send", "close", "CONNECTING", "OPEN", "CLOSING", "CLOSED", Symbol.toStringTag].includes(name))).toEqual([]);
+      expect(Reflect.ownKeys(p.WebSocket).filter((name) => !["length", "name", "prototype", "CONNECTING", "OPEN", "CLOSING", "CLOSED", Symbol.hasInstance].includes(name))).toEqual([]);
+      expect("_leave" in socket).toBe(false);
     });
   });
 

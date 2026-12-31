@@ -182,15 +182,19 @@ window.__ws = {
       .find((s) => s.name === name)
       .run({ WebSocket: window.WebSocket, at: (path) => `ws://localhost:${port}${path}`, elsewhere: (path) => `ws://elsewhere.localhost:${port}${path}`, nowhere: `ws://localhost:${dead}/` }),
   reflect,
-  /** The name of the WebSocket class where the script is not put: in a worker of the page, and in a frame the page made with no address. */
+  /**
+   * Whose the WebSocket class is where the script is not put: in a worker of the page, and in a frame the page made
+   * with no address. Both have the same name: the browser's own is told by its text, which no script can have.
+   */
   async elsewhere() {
-    const worker = new Worker(URL.createObjectURL(new Blob(["postMessage(WebSocket.name)"], { type: "text/javascript" })));
+    const whose = (text) => (/\[native code\]/.test(text) ? "the browser's own" : "the preview's");
+    const worker = new Worker(URL.createObjectURL(new Blob(["postMessage(Function.prototype.toString.call(WebSocket))"], { type: "text/javascript" })));
     const inWorker = await new Promise((resolve) => (worker.onmessage = (e) => resolve(e.data)));
     worker.terminate();
     const frame = document.body.appendChild(document.createElement("iframe"));
-    const inFrame = frame.contentWindow.WebSocket.name;
+    const inFrame = frame.contentWindow.Function.prototype.toString.call(frame.contentWindow.WebSocket);
     frame.remove();
-    return { "in the page": WebSocket.name, "in a worker": inWorker, "in a frame with no address": inFrame };
+    return { "in the page": whose(Function.prototype.toString.call(WebSocket)), "in a worker": whose(inWorker), "in a frame with no address": whose(inFrame) };
   },
   /** Opens a socket and leaves it open: for what the server is told when the page goes away. */
   leaveOpen: async (address) => (await watch(new WebSocket(address)).opened()) && true,

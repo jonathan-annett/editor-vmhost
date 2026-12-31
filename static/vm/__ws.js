@@ -60,7 +60,8 @@
   const own = VM.exec(location.pathname);
   const LOCAL = new Set(["localhost", "127.0.0.1", "[::1]"]);
   const TOKEN = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/;
-  const open = new Set();
+  /** The sockets that are not over, each with its goodbye for when the page goes away: a page cannot reach it. */
+  const open = new Map();
 
   /** Where in the box `url` leads: { port, path, href }, or null if it is not the box's. */
   function target(url) {
@@ -85,10 +86,6 @@
   }
 
   class PreviewWebSocket extends EventTarget {
-    static CONNECTING = 0;
-    static OPEN = 1;
-    static CLOSING = 2;
-    static CLOSED = 3;
     static [Symbol.hasInstance](x) {
       return x instanceof Native || Function.prototype[Symbol.hasInstance].call(this, x);
     }
@@ -99,7 +96,7 @@
     #protocol = "";
     #sends = Promise.resolve();
     #on = { open: null, message: null, error: null, close: null };
-    binaryType = "blob";
+    #binaryType = "blob";
 
     constructor(url, protocols = []) {
       const to = target(url);
@@ -122,7 +119,7 @@
       }
       const { port1, port2 } = new MessageChannel();
       this.#port = port1;
-      open.add(this);
+      open.set(this, () => this.#leave());
       port1.onmessage = ({ data }) => {
         if (data?.type === "open") {
           if (this.#state !== 0) return; // closed while it was connecting
@@ -131,7 +128,7 @@
           this.dispatchEvent(new Event("open"));
         } else if (data?.type === "message") {
           if (this.#state !== 1) return;
-          const value = typeof data.data === "string" ? data.data : this.binaryType === "arraybuffer" ? data.data : new Blob([data.data]);
+          const value = typeof data.data === "string" ? data.data : this.#binaryType === "arraybuffer" ? data.data : new Blob([data.data]);
           this.dispatchEvent(new MessageEvent("message", { data: value, origin: new URL(this.#url).origin }));
         } else if (data?.type === "close") {
           this.#closed(data);
@@ -164,17 +161,11 @@
     get bufferedAmount() {
       return 0;
     }
-    get CONNECTING() {
-      return 0;
+    get binaryType() {
+      return this.#binaryType;
     }
-    get OPEN() {
-      return 1;
-    }
-    get CLOSING() {
-      return 2;
-    }
-    get CLOSED() {
-      return 3;
+    set binaryType(value) {
+      this.#binaryType = value;
     }
 
     send(data) {
@@ -195,7 +186,8 @@
         .catch(() => {});
     }
 
-    close(code, reason) {
+    // Neither argument is needed: close.length is 0, as the browser's own.
+    close(code = undefined, reason = undefined) {
       if (code !== undefined && !(code === 1000 || (Number.isInteger(code) && code >= 3000 && code <= 4999))) {
         throw new DOMException("The close code must be 1000, or between 3000 and 4999.", "InvalidAccessError");
       }
@@ -208,7 +200,7 @@
     }
 
     /** The page is going away: say goodbye for it, as a browser would. */
-    _leave() {
+    #leave() {
       if (this.#state < 2) this.#port?.postMessage({ type: "close", code: 1000, reason: "" });
       this.#port?.close();
     }
@@ -244,8 +236,26 @@
     }
   }
 
+  // To a script that examines it, the class is the browser's own as far as a script can make it: its name, what a
+  // socket says it is, and its attributes, constants and methods as Web IDL makes them, enumerable and in the
+  // browser's order, the constants fixed on the class and on its prototype.
+  const proto = PreviewWebSocket.prototype;
+  const again = (name) => {
+    const made = Object.getOwnPropertyDescriptor(proto, name);
+    delete proto[name];
+    Object.defineProperty(proto, name, { ...made, enumerable: true });
+  };
+  for (const name of ["url", "readyState", "bufferedAmount", "onopen", "onerror", "onclose", "extensions", "protocol", "onmessage", "binaryType"]) again(name);
+  for (const [name, value] of [["CONNECTING", 0], ["OPEN", 1], ["CLOSING", 2], ["CLOSED", 3]]) {
+    Object.defineProperty(PreviewWebSocket, name, { value, enumerable: true });
+    Object.defineProperty(proto, name, { value, enumerable: true });
+  }
+  for (const name of ["close", "send"]) again(name);
+  Object.defineProperty(proto, Symbol.toStringTag, { value: "WebSocket", configurable: true });
+  Object.defineProperty(PreviewWebSocket, "name", { value: "WebSocket", configurable: true });
+
   window.addEventListener("pagehide", () => {
-    for (const socket of open) socket._leave();
+    for (const leave of open.values()) leave();
     open.clear();
   });
   window.WebSocket = PreviewWebSocket;

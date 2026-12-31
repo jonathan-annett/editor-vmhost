@@ -860,8 +860,7 @@ export const scenarios = [
   },
   {
     name: "the constants on the class cannot be changed",
-    expect: "fault",
-    why: "the preview's WebSocket has them as ordinary properties of its class: a page (by mistake) can change WebSocket.OPEN for every script of the page",
+    expect: "same",
     run: async (env) => {
       const WS = env.WebSocket;
       const before = WS.OPEN;

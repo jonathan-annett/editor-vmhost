@@ -25,7 +25,7 @@ export interface Posted {
   message: { type: string; socket: { port: number; path: string; protocols: string[] } };
   port: MessagePort;
 }
-export type ShimSocket = WebSocket & { _leave?: () => void };
+export type ShimSocket = WebSocket;
 export interface ShimClass {
   new (url?: unknown, protocols?: unknown): ShimSocket;
   readonly CONNECTING: number;
