@@ -63,7 +63,9 @@ They were learnt in the editor this came from. Do not weaken one without the own
   has no fallback that crops: a crop would take in whatever of the editor lies over it.
 - **The proxy is a public proxy, so it stays narrow**: only its listed sources, only paths
   their patterns allow, GET and HEAD, no query but the block number, nothing of the
-  request passed on but `Range`. A stored file's `ETag` comes from its path.
+  request passed on but `Range`. A stored file's `ETag` comes from its path. On a site of
+  its own it tells only the pages its operator listed (`LINUX_PROXY_ORIGINS`) that they
+  may read its answers: never every page (`*`), and with no list, none elsewhere.
 - **The machine may write the clipboard and never read it.**
 - **Only the machine's own disk can make it run something at boot, never the folder.**
   Opening a folder from someone else must not run its code.
@@ -91,7 +93,8 @@ They were learnt in the editor this came from. Do not weaken one without the own
 - `npm run check`: boots Linux in the demo page (`demo/`) in headless Chrome and uses it:
   the folder, `vmhost`, the preview, suspend and resume, a stop and a second boot. The demo
   is served by a plain server that calls the package's handlers itself (no Cloudflare
-  Worker), has its own small interface (no panel of the package's), and sends a strict
+  Worker), keeps the proxy on a site of its own (so every check proves the proxy across
+  origins), has its own small interface (no panel of the package's), and sends a strict
   content policy with exactly the additions of `src/page-needs.ts`. It fails if the
   browser refuses anything, so a change that needs more of the page is caught here. It
   needs Chrome (`CHROME=/path`), and the network for the Debian image the first time
@@ -106,5 +109,5 @@ They were learnt in the editor this came from. Do not weaken one without the own
 
 ## Not here yet
 
-The preview as parts for an editor with its own service worker, the proxy as a service on another origin, and in the demo's check: WebSockets in the preview,
+The preview as parts for an editor with its own service worker, and in the demo's check: WebSockets in the preview,
 pictures of the preview, and working with no network.

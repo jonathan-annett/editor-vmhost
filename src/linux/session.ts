@@ -35,7 +35,7 @@ import { unixFolder, type FolderChange, type UnixFolder } from "../fs/unix-folde
 import { clipboardKey, osc52Text, PBCOPY_PATH, PBCOPY_SCRIPT } from "./clipboard.js";
 import { VMHOST_PATH, vmhostScript } from "../vmhost/guest.js";
 import type { VmHostListener } from "../vmhost/server.js";
-import { DEBIAN_IMAGE_PATH, DEBIAN_ROUTES, UNKERNEL_RELEASE } from "./release.js";
+import { DEBIAN_IMAGE_PATH, DEBIAN_ROUTES, UNKERNEL_RELEASE, proxySite } from "./release.js";
 import type { SuspendStore, SuspendedInfo } from "./suspend.js";
 
 /**
@@ -182,6 +182,12 @@ export interface LinuxSessionOptions {
   onTerminals?(): void;
   /** A Wisp relay for the guest's TCP connections ("wss://host/"), or null for none. */
   relay?: string | null;
+  /**
+   * The site of the proxy for the Debian image and archive
+   * ("https://files.example"), where it is not the page's own: a service of
+   * its own, which lists this page's origin. Left out: the page's own site.
+   */
+  proxy?: string;
   /** The account the terminal runs as on Debian. */
   user: LinuxUser;
   /** Where this editor keeps a suspended machine. */
@@ -271,12 +277,12 @@ type Boot = { vm: WorkerKernel; system: LinuxSystem; fallback: string | null };
 const log = (message: string) => console.debug(`${label}: ${message}`);
 
 /** What Debian boots with: its image, its disk and its network. */
-function debianOptions(relay: string | null): CreateKernelOptions & { worker: true } {
+function debianOptions(relay: string | null, proxy: string): CreateKernelOptions & { worker: true } {
   return {
     worker: true,
     log,
     // The worker fetches the image itself, so it needs whole addresses.
-    distro: new URL(DEBIAN_IMAGE_PATH, location.href).href,
+    distro: new URL(DEBIAN_IMAGE_PATH, proxy).href,
     memoryMiB: MEMORY_MIB.debian,
     // The origin private file system only opens in a worker. Optional: if it cannot be had, boot without (vm.skippedDisks).
     disks: [{ kind: "data", template: "bundled", backend: "opfs", optional: true }],
@@ -286,7 +292,7 @@ function debianOptions(relay: string | null): CreateKernelOptions & { worker: tr
       backend: {
         kind: "wisp",
         servers: relay ? [relay] : [],
-        routes: Object.fromEntries(Object.entries(DEBIAN_ROUTES).map(([host, path]) => [host, new URL(path, location.href).href])),
+        routes: Object.fromEntries(Object.entries(DEBIAN_ROUTES).map(([host, path]) => [host, new URL(path, proxy).href])),
       },
     },
   };
@@ -294,9 +300,9 @@ function debianOptions(relay: string | null): CreateKernelOptions & { worker: tr
 const baseOptions = (): CreateKernelOptions & { worker: true } => ({ worker: true, log, memoryMiB: MEMORY_MIB.base });
 
 /** Debian with its disk and network, else the base system. */
-async function boot(relay: string | null): Promise<Boot> {
+async function boot(relay: string | null, proxy: string): Promise<Boot> {
   try {
-    return { vm: await createKernel(debianOptions(relay)), system: "debian", fallback: null };
+    return { vm: await createKernel(debianOptions(relay, proxy)), system: "debian", fallback: null };
   } catch (err) {
     console.warn(`${label}: Debian could not be started, starting the base system`, err);
     return { vm: await createKernel(baseOptions()), system: "base", fallback: (err as Error).message };
@@ -308,8 +314,8 @@ async function boot(relay: string | null): Promise<Boot> {
  * and network, and `folder` served again where it was mounted. Rejects if
  * anything is not as the snapshot needs it (the disk written since, for one).
  */
-async function resume(info: SuspendedInfo, bytes: Uint8Array, mountAt: string, folder: Fs): Promise<Boot> {
-  const options = info.system === "debian" ? debianOptions(info.relay) : baseOptions();
+async function resume(info: SuspendedInfo, bytes: Uint8Array, mountAt: string, folder: Fs, proxy: string): Promise<Boot> {
+  const options = info.system === "debian" ? debianOptions(info.relay, proxy) : baseOptions();
   const vm = await createKernel({ ...options, restore: decodeSnapshot(bytes), mounts: { [mountAt]: folder } });
   return { vm, system: info.system, fallback: null };
 }
@@ -331,6 +337,7 @@ const MAC = /Mac|iPhone|iPad/.test(navigator.platform);
 /** Boots Linux, mounts `dir` and shows a shell in `el`. Rejects (after cleaning up) if any of that fails. */
 export async function startLinux(el: HTMLElement, dir: FileSystemDirectoryHandle, opts: LinuxSessionOptions): Promise<LinuxSession> {
   const account = checkedUser(opts.user);
+  const proxy = proxySite(opts.proxy, location.href);
   label = opts.label ?? "linux";
   let vm: WorkerKernel | undefined;
   let stopped = false;
@@ -490,7 +497,7 @@ export async function startLinux(el: HTMLElement, dir: FileSystemDirectoryHandle
     if (info && saved) {
       const again = makeFolder(info.system === "debian", info.at);
       try {
-        booted = await resume(info, saved, opts.mountAt, again);
+        booted = await resume(info, saved, opts.mountAt, again, proxy);
         resumedFrom = info;
         served = again;
       } catch (err) {
@@ -499,7 +506,7 @@ export async function startLinux(el: HTMLElement, dir: FileSystemDirectoryHandle
     }
     await opts.suspended.drop();
     const relay = resumedFrom ? resumedFrom.relay : (opts.relay ?? null);
-    booted ??= await boot(relay);
+    booted ??= await boot(relay, proxy);
     const kernel = (vm = booted.vm);
     const { system, fallback } = booted;
     const bootMs = Math.round(performance.now() - t0);

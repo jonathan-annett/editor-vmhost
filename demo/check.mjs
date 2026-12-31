@@ -68,6 +68,22 @@ try {
     assert.match(await page.$eval("#status", (el) => el.textContent), /debian · booted in \d+ ms · user demo/);
   });
 
+  await step("the image and Debian's archive come from a proxy on another site, which lists this page", async () => {
+    const image = site.asked.filter((a) => a.path.startsWith("/linux/image/"));
+    assert.ok(image.length > 0, "the proxy's site was not asked for the image");
+    assert.ok(image.every((a) => a.origin === site.editor), `asked by ${[...new Set(image.map((a) => a.origin))].join(", ")}`);
+    assert.ok(image.some((a) => a.status === 206), `answered ${[...new Set(image.map((a) => a.status))].join(", ")}`);
+    // The editor's own site has no proxy here: a boot that used it would have failed.
+    assert.equal(await page.evaluate(async () => (await fetch(`/linux/image/${"v0"}/debian.erofs`)).status), 404);
+    const apt = await guest("sudo -n apt-get update 2>&1 | tail -3");
+    const deb = site.asked.filter((a) => a.path.startsWith("/linux/deb/"));
+    const paths = deb.map((a) => a.path);
+    assert.ok(paths.includes("/linux/deb/debian/dists/trixie/InRelease"), `apt asked: ${paths.join(", ") || "nothing"}\n${apt.out}`);
+    assert.ok(deb.every((a) => a.origin === site.editor));
+    const statuses = [...new Set(deb.filter((a) => a.method !== "OPTIONS").map((a) => a.status))];
+    console.log(`    ${image.length} requests for the image, ${deb.length} for Debian's archive (answered ${statuses.join(", ")}${statuses.every((x) => x === 502) ? ": this machine cannot reach deb.debian.org" : ""}), ${site.asked.filter((a) => a.method === "OPTIONS").length} of them the browser's own questions`);
+  });
+
   await step("a file made in Linux is in the folder, and the names the folder layer writes are hidden from the page's list", async () => {
     const r = await guest("echo made > /work/made.txt && chmod 600 /work/made.txt && ln -s made.txt /work/link && ls /work");
     assert.match(r.out, /made\.txt/, r.err);
