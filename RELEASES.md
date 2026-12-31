@@ -11,7 +11,10 @@ built files. A tag is never moved or deleted: a fix is a new tag.
    included: editing the file on GitHub's site makes one for you.
 3. On `main`, up to date: `npm run release`. It checks everything and makes the release
    commit, or says why not.
-4. Run the two commands it prints: they tag that commit and push it.
+4. Run the two commands it prints: they tag that commit and push it. **The tag goes on
+   the release commit, never on `main`**: `main` has no built files, and a tag on it
+   cannot be installed. If you make the tag on GitHub's site instead ("Draft a new
+   release"), choose the branch `release` as its target, after that branch has been pushed.
 5. Add the release to the table below, by pull request.
 
 Each release is marked here when it is **proven**:
@@ -24,4 +27,8 @@ An editor takes a release that has the mark for what it uses.
 
 | Release | Date | Changes the surface | Proven for aceedit | Proven for jzed |
 |---|---|---|---|---|
-| (none yet) | | | | |
+| v0.1.0 | 2026-12-31 | (the first) | **not usable** | **not usable** |
+
+**v0.1.0 cannot be installed. Do not pin it.** It was tagged on `main`, which has no built
+files, at a commit where `SURFACE.json` was not valid JSON. A tag is never moved, so it
+stays as it is, and the first release to use is the next one.
