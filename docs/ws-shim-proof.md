@@ -90,7 +90,6 @@ the editor's side (`host.ts`, `websocket.ts`).
 | 1 | `send(x); close()` drops `x`: text, bytes, a Blob, several, also from the open handler. The page is told nothing | sends what was given to `send()` before its goodbye | the script | yes |
 | 2 | A class that extends `WebSocket`, used for an address that is not the box's, gets an object that is not of that class: its methods are missing. And any socket of the browser's own counts as `instanceof` such a class | an object of the page's class for any address | the script | yes |
 | 3 | `close()` while connecting: when the editor hears of it before it has the connection, it connects, says a proper goodbye, and the page is told a clean close with 1000 and no error. If the server is slow to answer, the page is told nothing until the handshake's 10 s are over | error, then close with 1006, at once | the editor's side | yes |
-| 4 | A server that chooses none of the subprotocols the page offered: the socket opens, with `protocol` `""` | the connection fails (error, close 1006) | the editor's side | yes |
 | 7 | A goodbye from the server with a code that RFC 6455 lets no server send, other than 1005, 1006 and 1015 (below 1000, 1004, 1016 to 2999, 5000 and above): error, then close 1006 | Chrome takes any code but 1005, 1006 and 1015, and tells a clean close with it | the editor's side (`validWireCode`) | yes |
 
 ## Differences that are meant
@@ -126,7 +125,7 @@ what it tells, in the check and, where the check cannot reach, by hand:
 
 | How a connection ends, not clean | A page is told |
 |---|---|
-| It could not be made: nothing listens, the server answers with something that is no WebSocket's, or wrongly, or not in time | error, close 1006 |
+| It could not be made: nothing listens, the server answers with something that is no WebSocket's, or wrongly, or not in time; or its answer does not name exactly one of the subprotocols the page offered (none, when none was offered) | error, close 1006 |
 | The page's `close()` before it was open | error, close 1006 (but for fault 3) |
 | The server broke the protocol, also after the page's goodbye; a goodbye with a code that is never sent | error, close 1006 |
 | It was open, and the server ended it with no goodbye: at once, after messages, at a message of the page's, in the middle of a frame or of a message in pieces, or by resetting it | close 1006, no error |

@@ -30,7 +30,7 @@ export interface SocketRequest {
 }
 
 export interface SocketEvents {
-  /** The handshake is done. `protocol` is the subprotocol the server chose, or "". */
+  /** The handshake is done. `protocol` is the subprotocol the server chose: one of those offered, or "" if none was offered. */
   onOpen(protocol: string): void;
   onMessage(data: string | ArrayBuffer): void;
   /**
@@ -230,16 +230,29 @@ export function runWebSocket(stream: ByteDuplex, request: SocketRequest, events:
     const [status, ...rest] = head.split("\r\n");
     if (!/^HTTP\/1\.1 101(\s|$)/.test(status)) throw new ProtocolError(1006, `the server answered "${status.slice(0, 80)}", not a WebSocket`);
     const headers = new Map<string, string>();
+    // Every line that names a subprotocol, with what it names: none of them is taken for another.
+    const chosen: string[] = [];
     for (const line of rest) {
       const colon = line.indexOf(":");
-      if (colon > 0) headers.set(line.slice(0, colon).trim().toLowerCase(), line.slice(colon + 1).trim());
+      if (colon <= 0) continue;
+      const name = line.slice(0, colon).trim().toLowerCase();
+      const value = line.slice(colon + 1).trim();
+      headers.set(name, value);
+      if (name === "sec-websocket-protocol") chosen.push(value);
     }
     if ((headers.get("upgrade") ?? "").toLowerCase() !== "websocket") throw new ProtocolError(1006, "the server did not upgrade to a WebSocket");
     if (headers.get("sec-websocket-accept") !== (await acceptFor(key))) throw new ProtocolError(1006, "the server's WebSocket answer does not match the request");
     if (headers.get("sec-websocket-extensions")) throw new ProtocolError(1006, "the server uses a WebSocket extension that was not offered");
-    const protocol = headers.get("sec-websocket-protocol") ?? "";
-    if (protocol && !request.protocols.includes(protocol)) throw new ProtocolError(1006, "the server chose a subprotocol that was not offered");
-    return protocol;
+    // The subprotocol, as a browser judges it. With none offered the answer names none. With some offered it
+    // names one of them, once, and as it was offered, case and all: an answer that names none, names nothing,
+    // names one twice or names a list is no answer to what was asked.
+    if (chosen.length > 1) throw new ProtocolError(1006, "the server named a subprotocol more than once");
+    if (!chosen.length) {
+      if (request.protocols.length) throw new ProtocolError(1006, "the server chose none of the subprotocols offered");
+      return "";
+    }
+    if (!request.protocols.includes(chosen[0])) throw new ProtocolError(1006, "the server chose a subprotocol that was not offered");
+    return chosen[0];
   }
 
   async function frames(): Promise<void> {

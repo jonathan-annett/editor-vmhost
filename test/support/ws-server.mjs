@@ -173,10 +173,14 @@ export function connection(socket, on = {}) {
   return conn;
 }
 
-/** Answers a WebSocket's opening request as a server should. `protocol` is the subprotocol chosen, if any. */
-export function accept(req, socket, protocol) {
+/**
+ * Answers a WebSocket's opening request as a server should. `protocol` is the subprotocol chosen, if any. `said` is
+ * for an answer no server should give: each of its entries is one more line that names a subprotocol, as it is given.
+ */
+export function accept(req, socket, protocol, said = []) {
   const lines = ["HTTP/1.1 101 Switching Protocols", "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Accept: ${acceptOf(req.headers["sec-websocket-key"])}`];
   if (protocol) lines.push(`Sec-WebSocket-Protocol: ${protocol}`);
+  for (const value of said) lines.push(`Sec-WebSocket-Protocol:${value}`);
   socket.write(lines.join("\r\n") + "\r\n\r\n");
 }
 
@@ -202,7 +206,9 @@ export const behaviours = {
   "/told": (conn) => ({
     close: (code, reason) => conn.close(4000, code === undefined ? "no code" : `code ${code}, reason "${reason}"`),
   }),
-  // Chooses the subprotocol named (offered or not), and says which were offered.
+  // Chooses the subprotocol named (offered or not), and says which were offered. `pick` is the one chosen, in a line
+  // as a server writes it. Each `say` is a line that names a subprotocol with exactly what follows its colon: for a
+  // line with nothing in it, one with spaces around the name, a list in one line, or more lines than one.
   "/protocol": (conn, query, req) => {
     conn.text(`offered:${req.headers["sec-websocket-protocol"] ?? ""}`);
     return echo(conn);
@@ -319,7 +325,7 @@ export async function wsServer(pages = (req, res) => void res.writeHead(404).end
     if (refuse) return refuse(req, socket);
     const behave = behaviours[url.pathname];
     if (!behave) return socket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-    accept(req, socket, url.searchParams.get("pick"));
+    accept(req, socket, url.searchParams.get("pick"), url.searchParams.getAll("say"));
     const on = {};
     const conn = connection(socket, on);
     conn.path = req.url;

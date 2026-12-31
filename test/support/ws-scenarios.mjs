@@ -96,6 +96,24 @@ export async function session(env, path, use, protocols) {
   return w.done();
 }
 
+/** A line of the server's answer that names a subprotocol with exactly `text` after its colon (the server's `say`). */
+const say = (text) => `say=${encodeURIComponent(text)}`;
+
+/**
+ * What a page is told for each of several answers to the subprotocols it offered. A case is its name, the query
+ * that makes the server answer so, and what the page offers. Each gives a line: the events, with the socket's
+ * subprotocol at `open`.
+ */
+async function choices(env, cases) {
+  const out = [];
+  for (const [name, query, protocols] of cases) {
+    let had = "";
+    const trace = await session(env, `/protocol${query}`, (socket) => ((had = ` "${socket.protocol}"`), socket.close(1000)), protocols);
+    out.push(`${name}: ${trace.filter((t) => t.event && t.event !== "message").map((t) => (t.event === "close" ? `close ${t.code} "${t.reason}" ${t.wasClean}` : t.event === "open" ? `open${had}` : t.event)).join(", ")}`);
+  }
+  return out;
+}
+
 const SIZES = [0, 1, 125, 126, 65535, 65536, 1024 * 1024];
 
 /** A turn of the page's loop: every listener of an event that has come has been called by then. */
@@ -284,18 +302,63 @@ export const scenarios = [
   },
   {
     name: "a server that chooses none of the subprotocols offered is not connected to",
-    expect: "fault",
-    why: "the editor's WebSocket client takes an answer with no subprotocol, and the page is told the socket is open with protocol \"\"; a browser fails the connection (the standard's handshake, and Chrome)",
+    expect: "same",
+    run: (env) => session(env, "/protocol", null, ["chat", "v2.chat"]),
+  },
+  {
+    name: "a server that names no subprotocol, or nothing for one, is not connected to when some were offered, nor one that names nothing when none was",
+    expect: "same",
     run: (env) =>
-      session(
-        env,
-        "/protocol",
-        async (socket, w) => {
-          await w.messages(1);
-          socket.close(1000);
-        },
-        ["chat", "v2.chat"],
-      ),
+      choices(env, [
+        ["one offered, none chosen", "", ["chat"]],
+        ["one offered as one string, none chosen", "", "chat"],
+        ["offered, and a line with nothing in it", `?${say("")}`, ["chat"]],
+        ["offered, and a line with only spaces in it", `?${say("   ")}`, ["chat"]],
+        ["none offered, and a line with nothing in it", `?${say("")}`, undefined],
+      ]),
+  },
+  {
+    name: "a server that names a subprotocol more than once is not connected to",
+    expect: "same",
+    run: (env) =>
+      choices(env, [
+        ["the same one in two lines", `?${say(" chat")}&${say(" chat")}`, ["chat", "v2"]],
+        ["two that were offered, in two lines", `?${say(" chat")}&${say(" v2")}`, ["chat", "v2"]],
+        ["two that were offered, in two lines, the last offered first", `?${say(" v2")}&${say(" chat")}`, ["chat", "v2"]],
+        ["one, and a line with nothing in it", `?${say(" chat")}&${say("")}`, ["chat", "v2"]],
+        ["a line with nothing in it, and one", `?${say("")}&${say(" chat")}`, ["chat", "v2"]],
+        ["two that were offered, in one line", `?${say(" chat, v2")}`, ["chat", "v2"]],
+        ["two that were offered, in one line with no space", `?${say(" chat,v2")}`, ["chat", "v2"]],
+        ["the same one twice in one line", `?${say(" chat, chat")}`, ["chat", "v2"]],
+        ["one and a comma", `?${say(" chat,")}`, ["chat", "v2"]],
+        ["a comma and one", `?${say(" ,chat")}`, ["chat", "v2"]],
+      ]),
+  },
+  {
+    name: "a subprotocol is the one offered only as it was offered, case and all",
+    expect: "same",
+    run: (env) =>
+      choices(env, [
+        ["offered in small letters, chosen with a capital", `?${say(" Chat")}`, ["chat"]],
+        ["offered in capitals, chosen in small letters", `?${say(" chat")}`, ["CHAT"]],
+        ["chosen in quotes", `?${say(' "chat"')}`, ["chat"]],
+        ["none offered, none chosen", "", undefined],
+        ["several offered, the last chosen", `?${say(" v2")}`, ["chat", "v2"]],
+      ]),
+  },
+  {
+    name: "a subprotocol the server chose is taken with spaces or tabs around it, and with none after the colon",
+    expect: "same",
+    inNode: {
+      why: "Node's own WebSocket fails a connection whose subprotocol has spaces or tabs around it in the server's answer",
+      own: ['with spaces around it: open "chat", close 1000 "" true', 'with tabs around it: open "chat", close 1000 "" true', 'with nothing between the colon and it: open "chat", close 1000 "" true'],
+    },
+    run: (env) =>
+      choices(env, [
+        ["with spaces around it", `?${say("   chat   ")}`, ["chat"]],
+        ["with tabs around it", `?${say("\tchat\t")}`, ["chat"]],
+        ["with nothing between the colon and it", `?${say("chat")}`, ["chat"]],
+      ]),
   },
   {
     name: "a server that chooses a subprotocol that was not offered is not connected to",

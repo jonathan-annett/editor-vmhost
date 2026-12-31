@@ -23,7 +23,7 @@ const closeFrame = (code: number, reason = "") => serverFrame(0x88, new Uint8Arr
  * The server's end of a connection, by hand: it collects what the client
  * writes, answers the handshake, and gives the client's frames unmasked.
  */
-function fakeServer(opts: { answer?: (head: string) => Promise<string | Uint8Array> | string | Uint8Array } = {}) {
+function fakeServer(opts: { answer?: (head: string) => Promise<string | Uint8Array> | string | Uint8Array; protocol?: string } = {}) {
   let toClient!: ReadableStreamDefaultController<Uint8Array>;
   let got = new Uint8Array(0);
   let head: string | null = null;
@@ -52,7 +52,7 @@ function fakeServer(opts: { answer?: (head: string) => Promise<string | Uint8Arr
   const more = () => new Promise<void>((r) => (wake = r));
   const send = (bytes: Uint8Array | string) => toClient.enqueue(typeof bytes === "string" ? enc.encode(bytes) : bytes);
 
-  /** The client's request head; answers it (101 with the right key unless `answer` says otherwise). */
+  /** The client's request head; answers it (101 with the right key, and the subprotocol `protocol` if there is one, unless `answer` says otherwise). */
   async function handshake(): Promise<string> {
     for (;;) {
       const text = dec.decode(got);
@@ -65,7 +65,7 @@ function fakeServer(opts: { answer?: (head: string) => Promise<string | Uint8Arr
       await more();
     }
     const key = /^Sec-WebSocket-Key: (.+)$/m.exec(head)![1];
-    send(opts.answer ? await opts.answer(head) : `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${await acceptFor(key)}\r\n\r\n`);
+    send(opts.answer ? await opts.answer(head) : `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${await acceptFor(key)}\r\n${opts.protocol ? `Sec-WebSocket-Protocol: ${opts.protocol}\r\n` : ""}\r\n`);
     return head;
   }
 
@@ -122,7 +122,7 @@ function client(server: ReturnType<typeof fakeServer>, over: { protocols?: strin
 
 describe("the WebSocket client", () => {
   it("asks as a browser would, and opens on the right answer", async () => {
-    const server = fakeServer();
+    const server = fakeServer({ protocol: "v2" });
     const c = client(server, { protocols: ["chat", "v2"] });
     const head = await server.handshake();
     expect(head.split("\r\n")[0]).toBe("GET /ws?x=1 HTTP/1.1");
@@ -133,7 +133,7 @@ describe("the WebSocket client", () => {
     expect(head).toMatch(/^Origin: http:\/\/localhost:8000$/m);
     expect(head).toMatch(/^Sec-WebSocket-Protocol: chat, v2$/m);
     expect(head).not.toMatch(/Extensions/i);
-    expect(await c.until(1)).toEqual([{ open: "" }]);
+    expect(await c.until(1)).toEqual([{ open: "v2" }]);
   });
 
   it("knows the RFC's own example of an accept value", async () => {
@@ -394,6 +394,76 @@ describe("the WebSocket client", () => {
     }
   });
 
+  // The subprotocol: with none offered the answer names none, and with some offered it names one of them, once, as
+  // it was offered. Chrome does the same with each of these answers (npm run check:ws).
+  describe("the subprotocol of the server's answer", () => {
+    /** A client that offered `protocols` to a server whose answer has `lines`, each a line that names a subprotocol. */
+    const answered = async (protocols: string[], lines: string[]) => {
+      const server = fakeServer({
+        answer: async (head) => `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${await acceptFor(/^Sec-WebSocket-Key: (.+)$/m.exec(head)![1])}\r\n${lines.map((l) => `${l}\r\n`).join("")}\r\n`,
+      });
+      const c = client(server, { protocols });
+      await server.handshake();
+      await c.until(1);
+      return { server, c };
+    };
+    const P = "Sec-WebSocket-Protocol";
+
+    it("opens with none when none was offered, and with the one chosen of those offered", async () => {
+      for (const [protocols, lines, protocol] of [
+        [[], [], ""],
+        [["chat"], [`${P}: chat`], "chat"],
+        [["chat", "v2"], [`${P}: v2`], "v2"],
+        [["chat"], [`sec-websocket-protocol:chat`], "chat"],
+        [["chat"], [`${P}:  \tchat \t `], "chat"],
+        [["Chat", "chat"], [`${P}: chat`], "chat"],
+      ] as [string[], string[], string][]) {
+        expect((await answered(protocols, lines)).c.seen, lines.join()).toEqual([{ open: protocol }]);
+      }
+    });
+
+    it("fails a server that chooses none of those offered, or names nothing", async () => {
+      for (const lines of [[], [`${P}:`], [`${P}:   `]]) {
+        const { c } = await answered(["chat", "v2"], lines);
+        expect([c.seen, c.failed], lines.join()).toEqual([[{ close: 1006, reason: "", clean: false }], [true]]);
+      }
+    });
+
+    it("fails a server that names a subprotocol when none was offered, also one that names nothing", async () => {
+      for (const lines of [[`${P}: chat`], [`${P}:`]]) {
+        const { c } = await answered([], lines);
+        expect([c.seen, c.failed], lines.join()).toEqual([[{ close: 1006, reason: "", clean: false }], [true]]);
+      }
+    });
+
+    it("fails a server that names one that was not offered: another, one in other case, a list, one in quotes", async () => {
+      for (const line of [`${P}: other`, `${P}: Chat`, `${P}: CHAT`, `${P}: chat, v2`, `${P}: chat,v2`, `${P}: chat,`, `${P}: ,chat`, `${P}: chat, chat`, `${P}: "chat"`, `${P}: cha`, `${P}: chat v2`]) {
+        const { c } = await answered(["chat", "v2"], [line]);
+        expect([c.seen, c.failed], line).toEqual([[{ close: 1006, reason: "", clean: false }], [true]]);
+      }
+    });
+
+    it("fails a server that names a subprotocol more than once: the same, two that were offered, one and nothing", async () => {
+      for (const lines of [
+        [`${P}: chat`, `${P}: chat`],
+        [`${P}: chat`, `${P}: v2`],
+        [`${P}: v2`, `sec-websocket-protocol: chat`],
+        [`${P}: chat`, `${P}:`],
+        [`${P}:`, `${P}: chat`],
+        [`${P}: other`, `${P}: chat`],
+      ]) {
+        const { c } = await answered(["chat", "v2"], lines);
+        expect([c.seen, c.failed], lines.join()).toEqual([[{ close: 1006, reason: "", clean: false }], [true]]);
+      }
+    });
+
+    it("ends the connection at once when it fails, with no goodbye: there is no WebSocket to say it on", async () => {
+      const { server } = await answered(["chat"], []);
+      expect(await server.frame()).toBe(null);
+      await vi.waitFor(() => expect(server.stream.closed).toBe(true));
+    });
+  });
+
   it("gives up on a server that never answers", async () => {
     const server = fakeServer({ answer: () => "" });
     const c = client(server, { timeoutMs: 20 });
@@ -519,7 +589,7 @@ describe("serving a page's socket", () => {
   };
 
   it("connects to the port asked for, relays both ways, and ends once", async () => {
-    const server = fakeServer();
+    const server = fakeServer({ protocol: "vite-hmr" });
     const out = collect();
     let asked = 0;
     let done = 0;
@@ -529,7 +599,7 @@ describe("serving a page's socket", () => {
     expect(asked).toBe(3000);
     expect(head).toMatch(/^GET \/hmr HTTP\/1\.1\r\nHost: localhost:3000\r\n/);
     expect(head).toMatch(/^Origin: http:\/\/localhost:3000$/m);
-    expect(await out.until(1)).toEqual([{ type: "open", protocol: "", features: [...SOCKET_FEATURES] }]);
+    expect(await out.until(1)).toEqual([{ type: "open", protocol: "vite-hmr", features: [...SOCKET_FEATURES] }]);
     served.up({ type: "send", data: "ping" });
     expect(dec.decode((await server.frame())!.payload)).toBe("ping");
     server.send(serverFrame(0x81, "pong"));
@@ -552,6 +622,22 @@ describe("serving a page's socket", () => {
       let done = 0;
       serveSocket(request, connect, out.push, () => done++);
       expect(await out.until(1)).toEqual([{ type: "close", code: 1006, reason: "", clean: false }]);
+      expect(done).toBe(1);
+    }
+  });
+
+  it("tells a page an error and 1006, and never that it is open, when the server chose none of the subprotocols offered", async () => {
+    for (const closedFirst of [false, true]) {
+      const server = fakeServer();
+      const out = collect();
+      let done = 0;
+      const served = serveSocket({ port: 3000, path: "/", protocols: ["chat"] }, async () => server.stream, out.push, () => done++);
+      // A page that closed while connecting is told the same: there is no connection to say its goodbye on.
+      if (closedFirst) served.up({ type: "close", code: 1000, reason: "" });
+      await server.handshake();
+      expect(await out.until(1), String(closedFirst)).toEqual([{ type: "close", code: 1006, reason: "", clean: false }]);
+      expect("error" in out.down[0]!).toBe(false);
+      expect(await server.frame()).toBe(null);
       expect(done).toBe(1);
     }
   });
