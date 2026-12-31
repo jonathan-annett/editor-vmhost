@@ -91,7 +91,8 @@
     "build": "tsc -p tsconfig.build.json",
     "surface": "node scripts/surface.mjs --write",
     "demo": "node demo/server.mjs",
-    "check": "node demo/check.mjs"
+    "check": "node demo/check.mjs",
+    "release": "node scripts/release.mjs"
   },
   "dependencies": {
     "@xterm/addon-fit": "0.11.0",

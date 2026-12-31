@@ -91,9 +91,14 @@ They were learnt in the editor this came from. Do not weaken one without the own
   needs Chrome (`CHROME=/path`), and the network for the Debian image the first time
   (kept in `.demo-cache/`).
 - `npm run demo`: the same page to try by hand, at the address it prints.
+- `npm run release` (`-- --dry` to try it): makes what the owner tags, and neither tags nor
+  pushes. It refuses unless the tree is clean and is `main` as the remote has it, the
+  version is new, the surface is approved by the owner and matches the code, nothing runs
+  at install, and typecheck, the tests and `npm run check` pass. Then it builds and makes
+  a commit on the local branch `release` (`main`'s tree plus `dist/`), and prints the two
+  commands that publish it. **Those two commands are the owner's to run.**
 
 ## Not here yet
 
-The release script, the preview as parts for an editor with its own service worker, the
-proxy as a service on another origin, and in the demo's check: WebSockets in the preview,
+The preview as parts for an editor with its own service worker, the proxy as a service on another origin, and in the demo's check: WebSockets in the preview,
 pictures of the preview, and working with no network.
