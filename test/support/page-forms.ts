@@ -1,0 +1,194 @@
+// The script of a page of the box in its two forms, and a page to put it in:
+// for the proof of the page's WebSocket (docs/ws-shim-proof.md).
+//
+// Until static/vm/__ws.js is made from src/preview/page.ts there are two
+// copies, so everything is asked of both: of the module, and of the file as
+// it is served, run with the same stand-ins for its globals.
+import { readFileSync } from "node:fs";
+import net from "node:net";
+import { join } from "node:path";
+import { serveSocket, type BoxConnect } from "../../src/preview/host";
+import { installPage, type PageLogEntry, type PageWindow } from "../../src/preview/page";
+import type { ByteDuplex } from "../../src/preview/websocket";
+
+const SERVED = readFileSync(join(import.meta.dirname, "../../static/vm/__ws.js"), "utf8");
+
+/** Makes a window a page of the box. */
+export type PageForm = (win: PageWindow) => void;
+export const PAGE_FORMS: [string, PageForm][] = [
+  ["the module", installPage],
+  ["the file that is served", (win) => void new Function("window", "console", "location", "navigator", SERVED)(win, win.console, win.location, win.navigator)],
+];
+
+/** What the page's script hands its service worker. */
+export interface Posted {
+  message: { type: string; socket: { port: number; path: string; protocols: string[] } };
+  port: MessagePort;
+}
+export type ShimSocket = WebSocket & { _leave?: () => void };
+export interface ShimClass {
+  new (url?: unknown, protocols?: unknown): ShimSocket;
+  readonly CONNECTING: number;
+  readonly OPEN: number;
+  readonly CLOSING: number;
+  readonly CLOSED: number;
+  prototype: ShimSocket;
+}
+
+/** The browser's own WebSocket, as far as the page's script uses it: it only notes how it was made. */
+export class StandInNative {
+  constructor(
+    readonly url: unknown,
+    readonly protocols: unknown,
+  ) {}
+  send(): void {}
+}
+
+/**
+ * A page of the box with the script in it: its window as far as the script
+ * uses it. `controller` is the page's service worker (null: none is in
+ * charge of the page); without one named, what is posted to it is kept in
+ * `posted`. `native` is the browser's own WebSocket.
+ */
+export function page(install: PageForm, over: { at?: string; controller?: { postMessage(message: unknown, transfer: MessagePort[]): void } | null; native?: unknown } = {}) {
+  const listeners = new Map<string, (event: never) => void>();
+  const printed: { level: string; self: unknown; parts: unknown[] }[] = [];
+  const posted: Posted[] = [];
+  const print = (level: string) =>
+    function (this: unknown, ...parts: unknown[]) {
+      printed.push({ level, self: this, parts });
+      return `printed by ${level}`;
+    };
+  const controller = over.controller === undefined ? { postMessage: (message: never, transfer: MessagePort[]) => void posted.push({ message, port: transfer[0]! }) } : over.controller;
+  const win = {
+    console: { error: print("error"), warn: print("warn"), log: print("log"), info: print("info"), debug: print("debug") },
+    addEventListener: (type: string, listener: (event: never) => void) => void listeners.set(type, listener),
+    location: new URL(over.at ?? "https://preview.example/vm/8000/app/"),
+    navigator: { serviceWorker: controller ? { controller } : {} },
+    WebSocket: over.native ?? StandInNative,
+  } as unknown as Omit<PageWindow, "WebSocket" | "console"> & { WebSocket: ShimClass; __previewLog: PageLogEntry[]; console: Record<string, (...parts: unknown[]) => unknown> };
+  install(win as unknown as PageWindow);
+  return { win, listeners, printed, posted, WebSocket: win.WebSocket };
+}
+
+/** Everything that arrives on a port, and a way to wait for it. */
+export function heard(port: MessagePort) {
+  const got: unknown[] = [];
+  let wake: (() => void) | null = null;
+  port.onmessage = (e) => {
+    got.push(e.data);
+    wake?.();
+  };
+  return {
+    got,
+    /** Waits until `n` messages have arrived. */
+    async until(n: number) {
+      while (got.length < n) await new Promise<void>((r) => (wake = r));
+      return got;
+    },
+  };
+}
+
+/**
+ * A turn of the loop in which every message already posted on a port has
+ * arrived: for showing that something did *not* happen. (Where something is
+ * expected to happen, it is waited for instead.)
+ */
+export const settle = (ms = 15) => new Promise((r) => setTimeout(r, ms));
+
+/** A connection of this machine as the stream of bytes the editor's WebSocket client speaks over. */
+export function duplex(socket: net.Socket): ByteDuplex {
+  return {
+    readable: new ReadableStream<Uint8Array>({
+      start(controller) {
+        socket.on("data", (chunk: Buffer) => controller.enqueue(new Uint8Array(chunk)));
+        socket.on("end", () => {
+          try {
+            controller.close();
+          } catch {
+            // closed already
+          }
+        });
+        socket.on("error", () => {
+          try {
+            controller.close();
+          } catch {
+            // closed already
+          }
+        });
+      },
+      cancel: () => void socket.destroy(),
+    }),
+    writable: new WritableStream<Uint8Array>({
+      write: (chunk) => new Promise<void>((resolve, reject) => socket.write(chunk, (err) => (err ? reject(err) : resolve()))),
+      close: () => void socket.end(),
+    }),
+    close: () => void socket.destroy(),
+  };
+}
+
+/** Connects to a port of this machine's localhost, as the box's connect does to a port of the box. */
+export const connectLocal: BoxConnect = (port) =>
+  new Promise((resolve, reject) => {
+    const socket = net.connect(port, "127.0.0.1");
+    socket.once("connect", () => resolve(duplex(socket)));
+    socket.once("error", reject);
+  });
+
+/**
+ * The editor's side of a page's sockets, by the editor's own `serveSocket`
+ * (as PreviewHost wires it), in place of the page's service worker: every
+ * socket the page opens is spoken, as a real WebSocket, to this machine's
+ * localhost. `connect` may be another way to get there.
+ *
+ * `order` is for a socket the page closes while it is still connecting,
+ * where two things race: "connection first" holds back what the page says
+ * until the connection is made, "goodbye first" holds back the connection
+ * until the page has said something.
+ */
+export function editorFor(connect: BoxConnect = connectLocal, order?: "connection first" | "goodbye first") {
+  const ports = new Set<MessagePort>();
+  const live = new Set<{ drop(): void }>();
+  return {
+    live,
+    controller: {
+      postMessage(message: unknown, transfer: MessagePort[]) {
+        const back = transfer[0]!;
+        ports.add(back);
+        let said!: () => void;
+        const first = new Promise<void>((r) => (said = r));
+        let made!: () => void;
+        // A turn after the connection is made: by then the editor has it.
+        const connected = new Promise<void>((r) => (made = r)).then(() => new Promise<void>((r) => setTimeout(r, 0)));
+        const served = serveSocket(
+          (message as { socket?: unknown }).socket,
+          async (port) => {
+            if (order === "goodbye first") await first;
+            try {
+              return await connect(port);
+            } finally {
+              made();
+            }
+          },
+          (down, list) => back.postMessage(down, list ?? []),
+          () => {
+            live.delete(served);
+            back.close();
+          },
+        );
+        live.add(served);
+        back.onmessage = (e) => {
+          if (order === "connection first") void connected.then(() => served.up(e.data));
+          else served.up(e.data);
+          said();
+        };
+        back.addEventListener("close", () => served.drop());
+      },
+    },
+    /** Ends what is still open. */
+    close() {
+      for (const s of [...live]) s.drop();
+      for (const port of ports) port.close();
+    },
+  };
+}
