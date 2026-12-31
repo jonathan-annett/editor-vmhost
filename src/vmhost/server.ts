@@ -3,7 +3,7 @@
 // neither Linux nor the editor: it is given something to accept connections
 // from, and the actions.
 
-import { CALL_TIMEOUT_MS, formatReply, MAX_ANSWER, MAX_CALL_BYTES, parseCall, plain, VmHostError, VmHostNoAnswer, type VmHostActions, type VmHostCall, pictureLines } from "./protocol";
+import { CALL_TIMEOUT_MS, formatReply, MAX_ANSWER, MAX_CALL_BYTES, parseCall, plain, VmHostError, VmHostNoAnswer, type VmHostActions, type VmHostCall, pictureLines } from "./protocol.js";
 
 /** One connection from the box: bytes in, bytes or text out. */
 export interface VmHostConnection {

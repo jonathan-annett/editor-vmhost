@@ -2,8 +2,8 @@
 // preview origin, and the answering of what it asks for. It knows nothing
 // of Linux: it is given a function that fetches from the box.
 
-import { BRIDGE_PATH, MAX_SOCKETS, MAX_SOCKET_MESSAGE, boxUrl, checkLook, checkRequest, checkSocket, checkSocketUp, previewLocation, type PreviewLook, type PreviewReply, type SocketDown } from "./protocol";
-import { runWebSocket, type ByteDuplex, type Socket } from "./websocket";
+import { BRIDGE_PATH, MAX_SOCKETS, MAX_SOCKET_MESSAGE, boxUrl, checkLook, checkRequest, checkSocket, checkSocketUp, previewLocation, type PreviewLook, type PreviewReply, type SocketDown } from "./protocol.js";
+import { runWebSocket, type ByteDuplex, type Socket } from "./websocket.js";
 
 /** Fetches from the box: `url` is http://localhost:<port>/… as seen from inside it. */
 export type BoxFetch = (url: string, init: RequestInit) => Promise<Response>;
