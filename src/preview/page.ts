@@ -186,6 +186,8 @@ export function installPage(win: PageWindow): void {
     #binaryType: "blob" | "arraybuffer" = "blob";
     /** Whether the editor's side takes a goodbye with no code: it says so when the socket opens, and one from before does not. */
     #bare = false;
+    /** Whether the page was told that the socket is open: one that never was has failed, however it ends. */
+    #opened = false;
 
     constructor(url: string | URL, protocols: string | string[] = []) {
       // An address must be given, whatever it is: undefined is the address "undefined", and none at all is refused.
@@ -221,6 +223,7 @@ export function installPage(win: PageWindow): void {
           this.#state = 1;
           this.#protocol = String(data.protocol || "");
           this.#bare = Array.isArray(data.features) && data.features.includes("close-no-code");
+          this.#opened = true;
           this.dispatchEvent(new Event("open"));
         } else if (data?.type === "message") {
           if (this.#state !== 1) return;
@@ -233,12 +236,19 @@ export function installPage(win: PageWindow): void {
       worker.postMessage({ type: "preview:socket", socket: { port: to.port, path: to.path, protocols: list } }, [port2]);
     }
 
-    #closed({ code, reason, clean }: { code?: unknown; reason?: unknown; clean?: unknown }): void {
+    /**
+     * The socket is over: the page is told the close, and before it an error if the connection failed. A close
+     * that is not clean is a failure unless the editor's side says there is no error to tell (`error: false`, of a
+     * connection that was open and just ended): one from before it says nothing of it, and nothing but false is
+     * taken for it, so that an error is told, as it was before every close that is not clean. It is taken only
+     * for a socket the page was told is open: one the page closed before that has failed, as a browser's has.
+     */
+    #closed({ code, reason, clean, error }: { code?: unknown; reason?: unknown; clean?: unknown; error?: unknown }): void {
       if (this.#state === 3) return;
       this.#state = 3;
       this.#port?.close();
       open.delete(this);
-      if (!clean) this.dispatchEvent(new Event("error"));
+      if (!clean && !(error === false && this.#opened)) this.dispatchEvent(new Event("error"));
       this.dispatchEvent(new CloseEvent("close", { code: Number(code) || 1006, reason: String(reason || ""), wasClean: !!clean }));
     }
 

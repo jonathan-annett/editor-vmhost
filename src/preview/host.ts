@@ -75,10 +75,13 @@ export function serveSocket(request: unknown, connect: BoxConnect | null, down: 
   let socket: Socket | null = null;
   let over = false;
   let waiting: { code?: number; reason?: string } | null = null;
-  const end = (code: number, reason: string, clean: boolean) => {
+  // `error` is whether a browser would tell the page an error before this close: for every close that is not
+  // clean but that of a connection that was open and just ended. Only then is anything said of it, and a script
+  // that knows nothing of it tells an error before every close that is not clean, as the first ones did.
+  const end = (code: number, reason: string, clean: boolean, error = !clean) => {
     if (over) return;
     over = true;
-    down({ type: "close", code, reason, clean });
+    down(clean || error ? { type: "close", code, reason, clean } : { type: "close", code, reason, clean, error: false });
     done();
   };
   const req = checkSocket(request);
@@ -102,8 +105,9 @@ export function serveSocket(request: unknown, connect: BoxConnect | null, down: 
             onMessage: (data) => (typeof data === "string" ? down({ type: "message", data }) : down({ type: "message", data }, [data])),
             // The client says why it failed a server that broke the protocol, and with which code it told the
             // server so. A page is told of a failed connection only that it failed, as by a browser: 1006 and
-            // no reason. A message over the bound is the editor's own refusal, and the page is told that.
-            onClose: (code, reason, clean) => (clean || code === 1009 ? end(code, reason, clean) : end(1006, "", false)),
+            // no reason. A message over the bound is the editor's own refusal, and the page is told that. A
+            // connection that was open and ended with no goodbye has not failed: the page is told 1006 and no error.
+            onClose: (code, reason, clean, failed) => (clean || code === 1009 ? end(code, reason, clean) : end(1006, "", false, failed)),
           },
         );
       },

@@ -36,8 +36,13 @@ export interface SocketEvents {
   /**
    * Always the last call, and called once. `clean` if both sides said goodbye. Not clean, with a code other
    * than 1006: the server broke the protocol or sent too much, and this is the code it was told and why.
+   *
+   * `failed` tells the two kinds of ending that are not clean apart, as a browser does for a page (it tells an
+   * error for the first and none for the second). Failed: the connection could not be made, the server broke
+   * the protocol or sent too much, or this side gave it up (close() before it was open, abort()). Not failed: a
+   * connection that was open ended with no goodbye from the server, or with none in answer to ours in time.
    */
-  onClose(code: number, reason: string, clean: boolean): void;
+  onClose(code: number, reason: string, clean: boolean, failed: boolean): void;
 }
 
 export interface Socket {
@@ -115,10 +120,10 @@ class Inbox {
   private size = 0;
   constructor(private readonly reader: ReadableStreamDefaultReader<Uint8Array>) {}
 
-  /** False at the end of the stream. */
+  /** False at the end of the stream. A connection that breaks (it was reset) has ended there. */
   private async more(): Promise<boolean> {
-    const { done, value } = await this.reader.read();
-    if (done) return false;
+    const { done, value } = await this.reader.read().catch(() => ({ done: true, value: undefined }));
+    if (done || !value) return false;
     if (value.length) {
       this.parts.push(value);
       this.size += value.length;
@@ -185,7 +190,7 @@ export function runWebSocket(stream: ByteDuplex, request: SocketRequest, events:
     writes = writes.then(() => writer.write(bytes)).catch(() => {});
   };
 
-  const finish = (code: number, reason: string, clean: boolean) => {
+  const finish = (code: number, reason: string, clean: boolean, failed: boolean) => {
     if (state === "closed") return;
     state = "closed";
     clearTimeout(closeTimer);
@@ -194,8 +199,12 @@ export function runWebSocket(stream: ByteDuplex, request: SocketRequest, events:
       await reader.cancel().catch(() => {});
       await Promise.resolve(stream.close?.()).catch(() => {});
     });
-    events.onClose(code, reason, clean);
+    events.onClose(code, reason, clean, failed);
   };
+  /** The connection could not be made, or is given up: not clean, and a failure. */
+  const fail = () => finish(1006, "", false, true);
+  /** A connection that was open is over with no goodbye from the server: not clean, and no failure. */
+  const ended = () => finish(1006, "", false, false);
 
   /** The goodbye: a close frame with the code and the reason, or with nothing in it if there is no code. */
   const sendClose = (code: number | undefined, reason: string) => {
@@ -239,7 +248,7 @@ export function runWebSocket(stream: ByteDuplex, request: SocketRequest, events:
     let kind: number | null = null;
     for (;;) {
       const head = await inbox.take(2);
-      if (!head) return finish(1006, "", false);
+      if (!head) return ended();
       const fin = (head[0] & 0x80) !== 0;
       const opcode = head[0] & 0x0f;
       if (head[0] & 0x70) throw new ProtocolError(1002, "reserved bits set");
@@ -248,18 +257,18 @@ export function runWebSocket(stream: ByteDuplex, request: SocketRequest, events:
       if (opcode >= 8 && (!fin || length > 125)) throw new ProtocolError(1002, "bad control frame");
       if (length === 126) {
         const ext = await inbox.take(2);
-        if (!ext) return finish(1006, "", false);
+        if (!ext) return ended();
         length = (ext[0] << 8) | ext[1];
       } else if (length === 127) {
         const ext = await inbox.take(8);
-        if (!ext) return finish(1006, "", false);
+        if (!ext) return ended();
         const view = new DataView(ext.buffer);
         if (view.getUint32(0) !== 0) throw new ProtocolError(1009, "message too big");
         length = view.getUint32(4);
       }
       if (opcode < 8 && total + length > maxMessage) throw new ProtocolError(1009, "message too big");
       const payload = await inbox.take(length);
-      if (!payload) return finish(1006, "", false);
+      if (!payload) return ended();
 
       if (opcode === OP.PING) {
         if (!sentClose) write(clientFrame(OP.PONG, payload));
@@ -279,7 +288,7 @@ export function runWebSocket(stream: ByteDuplex, request: SocketRequest, events:
           }
         }
         sendClose(code === 1005 ? 1000 : code, "");
-        return finish(code, reason, true);
+        return finish(code, reason, true, false);
       } else if (opcode === OP.TEXT || opcode === OP.BINARY || opcode === OP.CONT) {
         // After our own goodbye, what still arrives of messages is dropped unread, as by a browser, also if it is
         // out of order or not text: only the server's goodbye is waited for.
@@ -322,7 +331,7 @@ export function runWebSocket(stream: ByteDuplex, request: SocketRequest, events:
   }
 
   void (async () => {
-    const timer = setTimeout(() => finish(1006, "", false), request.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+    const timer = setTimeout(fail, request.timeoutMs ?? DEFAULT_TIMEOUT_MS);
     try {
       const protocol = await handshake();
       clearTimeout(timer);
@@ -338,9 +347,9 @@ export function runWebSocket(stream: ByteDuplex, request: SocketRequest, events:
       if (err instanceof ProtocolError && now !== "connecting" && err.code !== 1006) {
         // Tell the server why, then go: it broke the protocol, so its goodbye is not waited for.
         sendClose(err.code, err.message);
-        finish(err.code, err.message, false);
+        finish(err.code, err.message, false, true);
       } else {
-        finish(1006, "", false);
+        fail();
       }
     }
   })();
@@ -352,15 +361,16 @@ export function runWebSocket(stream: ByteDuplex, request: SocketRequest, events:
       else write(clientFrame(OP.BINARY, data instanceof Uint8Array ? data : new Uint8Array(data)));
     },
     close(code, reason = "") {
-      if (state === "connecting") return finish(1006, "", false);
+      if (state === "connecting") return fail();
       if (state !== "open") return;
       state = "closing";
       sendClose(code, reason);
-      // A server that never says goodbye is not waited for long.
-      closeTimer = setTimeout(() => finish(1006, "", false), CLOSE_WAIT_MS);
+      // A server that never says goodbye is not waited for long. No answer is no failure: a browser, which waits
+      // longer, then tells a page a close that is not clean and no error.
+      closeTimer = setTimeout(ended, CLOSE_WAIT_MS);
     },
     abort() {
-      finish(1006, "", false);
+      fail();
     },
   };
 }

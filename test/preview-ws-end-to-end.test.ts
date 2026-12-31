@@ -1,8 +1,10 @@
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { PreviewHost, serveSocket, type BoxConnect } from "../src/preview/host";
 import { MAX_SOCKETS, MAX_SOCKET_MESSAGE, type SocketDown } from "../src/preview/protocol";
 import type { ByteDuplex } from "../src/preview/websocket";
-import { connectLocal, editorFor, page, PAGE_FORMS, type PageForm } from "./support/page-forms";
+import { connectLocal, editorFor, page, PAGE_FORMS, RELEASED_FILE, RELEASED_FORM, type PageForm } from "./support/page-forms";
 // @ts-expect-error a plain script, with no types
 import { scenarios as untyped, watch as untypedWatch } from "./support/ws-scenarios.mjs";
 // @ts-expect-error a plain script, with no types
@@ -192,6 +194,36 @@ describe.skipIf(!canCompare).each(PAGE_FORMS)("a page's WebSocket against a real
     });
   });
 
+  // That a close has no error to tell came later too: the editor's side says it on the close itself, and a close
+  // that says nothing of it means what it always meant. So either mix tells an error before every close that is not
+  // clean, as both did before, and nothing else of a socket changes.
+  describe("a connection that just ends, when the script and the editor's side are not of one version", () => {
+    const outline = (trace: unknown) => (trace as Told[]).filter((t) => t.event).map((t) => (t.event === "close" ? `close ${t.code} "${t.reason}" ${t.wasClean}` : t.event));
+    const ending = ["a connection the server ends with no goodbye", "a connection the server ends at a message", "a connection the server resets", "a connection the server ends in the middle of a frame", "a connection the server ends at the page's goodbye"];
+
+    it("is told as a close with 1006 and no error when both are of now", async () => {
+      for (const name of ending) expect(outline(await run(scenario(name), previews())), name).toEqual(["open", 'close 1006 "" false']);
+    });
+    it("is told as an error and a close with 1006 by the script of now with an older editor, as before", async () => {
+      for (const name of ending) expect(outline(await run(scenario(name), previews(undefined, "an older editor"))), name).toEqual(["open", "error", 'close 1006 "" false']);
+    });
+    it("is told as an error and a close with 1006 by an older script with the editor of now, as before", async () => {
+      for (const name of ending) expect(outline(await run(scenario(name), previews(undefined, "an older script"))), name).toEqual(["open", "error", 'close 1006 "" false']);
+    });
+    it("either mix tells a connection that failed, and a clean close, as when both are of now", async () => {
+      const names = ["a server that answers 404", "a port on which nothing listens", "a frame from the server that breaks the protocol", "the server's goodbye is told with its code and reason", "close(1000) is answered and told as clean"];
+      const now = previews();
+      for (const age of ["an older editor", "an older script"] as const) {
+        const WS = previews(undefined, age);
+        for (const name of names) {
+          const s = scenario(name);
+          expect(await run(s, WS), `${age}: ${s.name}`).toEqual(await run(s, now));
+        }
+      }
+      await vi.waitFor(() => expect(left()).toEqual([]), 5000);
+    });
+  });
+
   it("ends every connection it made when its sockets are over", async () => {
     const WS = previews();
     for (const name of ["text of every length form", "a server that answers 404", "a frame from the server that breaks the protocol", "the server's goodbye with no code"]) await run(scenario(name), WS);
@@ -209,7 +241,7 @@ describe.skipIf(!canCompare)("the editor's side of a page's WebSocket", () => {
 
   // Seen in Chrome by hand, not by the check (it takes a minute): its own WebSocket waits 60 s, and then tells a close
   // with 1006 and no error.
-  it("gives up a server that never answers the page's goodbye after 3 s, and tells an error and 1006 (a browser waits longer, and tells no error)", async () => {
+  it("gives up a server that never answers the page's goodbye after 3 s, and tells a close with 1006 and no error (a browser tells the same, after a longer wait)", async () => {
     editor = editorFor();
     const socket = new (page(PAGE_FORMS[0]![1], { controller: editor.controller }).WebSocket)(at("/deaf"));
     const w = watch(socket);
@@ -217,7 +249,7 @@ describe.skipIf(!canCompare)("the editor's side of a page's WebSocket", () => {
     const began = Date.now();
     socket.close(1000);
     await w.done();
-    expect(w.trace.filter((t) => t.event).map((t) => (t.event === "close" ? `close ${t.code} ${t.wasClean}` : t.event))).toEqual(["open", "error", "close 1006 false"]);
+    expect(w.trace.filter((t) => t.event).map((t) => (t.event === "close" ? `close ${t.code} ${t.wasClean}` : t.event))).toEqual(["open", "close 1006 false"]);
     expect(Date.now() - began).toBeGreaterThanOrEqual(2900);
     expect(Date.now() - began).toBeLessThan(8000);
   }, 10_000);
@@ -266,6 +298,105 @@ describe.skipIf(!canCompare)("the editor's side of a page's WebSocket", () => {
     await w.done();
     expect(w.trace.at(-1)).toMatchObject({ code: 4001, reason: `binary:${MAX_SOCKET_MESSAGE}`, wasClean: true });
   }, 30_000);
+});
+
+// A browser may hold the script of an earlier release (the preview's service worker keeps it for when there is no
+// network) while the editor's side is of now. This is that script itself, not a stand-in: the file of release
+// v0.1.1 as it was served, with the editor's serveSocket and runWebSocket of now and a real server. It has the
+// faults that were put right since, so the suite is not run against it: only that what it did then, it still does.
+describe.skipIf(!canCompare)("a page that still has the script of the first release that could be used (v0.1.1) is served by the editor of now as it was then", () => {
+  let editor: ReturnType<typeof editorFor>;
+  afterEach(() => editor?.close());
+  const released = () => {
+    editor = editorFor();
+    return page(RELEASED_FORM, { at: `https://preview.example/vm/${server.port}/`, controller: editor.controller, native: WebSocket });
+  };
+  const outline = (trace: Told[]) => trace.filter((t) => t.event).map((t) => (t.event === "close" ? `close ${t.code} "${t.reason}" ${t.wasClean}` : t.event === "message" ? `message ${(t as { data?: unknown }).data}` : t.event));
+  /** What the server was told as the goodbye of the socket that asked for `path`. */
+  const goodbye = async (path: string) => (await vi.waitFor(() => server.ended.find((e) => e.path === path) ?? Promise.reject(new Error("not over yet")))).goodbye;
+
+  it("is the file of that release, as it was: nothing below its first line has changed", () => {
+    const file = readFileSync(RELEASED_FILE, "utf8");
+    const body = file.slice(file.indexOf("\n") + 1);
+    expect(file.split("\n")[0]).toMatch(/^\/\/ .*v0\.1\.1.*Never edited/);
+    expect(createHash("sha256").update(body).digest("hex")).toBe("36b3daa0d877416571504ada8df0b53642ded2d670a7d7c86526505b5d93f878");
+    // It is that script and not the one of now: it knows nothing of what came later.
+    expect(body).not.toMatch(/features|close-no-code|error !== false/);
+  });
+  it("connects, and has the subprotocol the server chose", async () => {
+    const socket = new (released().WebSocket)(at("/protocol?pick=chat"), ["chat", "other"]);
+    const w = watch(socket) as ReturnType<typeof watch> & { messages(n: number): Promise<boolean> };
+    expect(await w.opened()).toBe(true);
+    expect([socket.readyState, socket.protocol, socket.url]).toEqual([1, "chat", at("/protocol?pick=chat")]);
+    await w.messages(1);
+    socket.close(1000);
+    expect(outline(await w.done())).toEqual(["open", "message offered:chat, other", 'close 1000 "" true']);
+  });
+  it("sends and hears text and bytes", async () => {
+    const socket = new (released().WebSocket)(at("/echo"));
+    const w = watch(socket) as ReturnType<typeof watch> & { messages(n: number): Promise<boolean> };
+    await w.opened();
+    socket.send("text \u2603");
+    socket.send(new Uint8Array([1, 2, 3]));
+    await w.messages(2);
+    socket.binaryType = "arraybuffer";
+    socket.send(new Uint8Array([4, 5]).buffer);
+    socket.send(new Blob(["blob"]));
+    await w.messages(4);
+    socket.close(1000);
+    const trace = await w.done();
+    expect(outline(trace)).toEqual(["open", "message text \u2603", expect.stringMatching(/^message Blob of 3 bytes #/), expect.stringMatching(/^message ArrayBuffer of 2 bytes #/), expect.stringMatching(/^message ArrayBuffer of 4 bytes #/), 'close 1000 "" true']);
+  });
+  it("closes with a code and a reason, which reach the server and come back", async () => {
+    const socket = new (released().WebSocket)(at("/echo?released=code"));
+    const w = watch(socket);
+    await w.opened();
+    socket.close(3001, "why");
+    expect(outline(await w.done())).toEqual(["open", 'close 3001 "why" true']);
+    expect(await goodbye("/echo?released=code")).toBe(3001);
+  });
+  it("closes with no code, and the server and the page are told 1000, as that release did", async () => {
+    const socket = new (released().WebSocket)(at("/told?released=bare"));
+    const w = watch(socket);
+    await w.opened();
+    socket.close();
+    // The server answers with what it was told.
+    expect(outline(await w.done())).toEqual(["open", 'close 4000 "code 1000, reason \"\"" true']);
+    expect(await goodbye("/told?released=bare")).toBe(1000);
+    const echoed = new (released().WebSocket)(at("/echo?released=bare"));
+    const w2 = watch(echoed);
+    await w2.opened();
+    echoed.close();
+    expect(outline(await w2.done())).toEqual(["open", 'close 1000 "" true']);
+  });
+  it("is told of a server's goodbye, with its code and reason, and with none", async () => {
+    const WS = released().WebSocket;
+    expect(outline(await watch(new WS(at("/close?code=4001&reason=bye"))).done())).toEqual(["open", 'close 4001 "bye" true']);
+    expect(outline(await watch(new WS(at("/close"))).done())).toEqual(["open", 'close 1005 "" true']);
+  });
+  it("is told of a connection that just ends with an error and a close with 1006, as that release did", async () => {
+    const WS = released().WebSocket;
+    for (const path of ["/drop", "/drop?how=reset", "/drop?at=frame"]) expect(outline(await watch(new WS(at(path))).done()), path).toEqual(["open", "error", 'close 1006 "" false']);
+    const closing = watch(new WS(at("/drop?after=close")));
+    await closing.opened();
+    closing.socket.close(1000);
+    expect(outline(await closing.done())).toEqual(["open", "error", 'close 1006 "" false']);
+  });
+  it("is told of a connection that failed with an error and a close with 1006", async () => {
+    const WS = released().WebSocket;
+    expect(outline(await watch(new WS(at("/404"))).done())).toEqual(["error", 'close 1006 "" false']);
+    expect(outline(await watch(new WS(`ws://localhost:${dead}/`)).done())).toEqual(["error", 'close 1006 "" false']);
+    expect(outline(await watch(new WS(at("/bad?frame=reserved"))).done())).toEqual(["open", "error", 'close 1006 "" false']);
+  });
+  it("leaves nothing open at the server", async () => {
+    const WS = released().WebSocket;
+    const w = watch(new WS(at("/echo")));
+    await w.opened();
+    w.socket.close(1000);
+    await w.done();
+    await vi.waitFor(() => expect(left()).toEqual([]), 5000);
+    expect(editor.live.size).toBe(0);
+  });
 });
 
 /**

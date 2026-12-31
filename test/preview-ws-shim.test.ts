@@ -678,6 +678,86 @@ describe.each(PAGE_FORMS)("the page's WebSocket (%s)", (_form, form) => {
       await once(socket, "close");
       expect(seen).toEqual(["error (state 3)", 'close 1006 "" false (state 3)']);
     });
+    // A browser tells an error only of a connection that failed. One that was open and just ended has not, and the
+    // editor's side says so on its close (`error: false`): the page is told the close alone.
+    it("tells a close that is not clean with no error before it, when the editor's side says there is none to tell", async () => {
+      const p = pageAt();
+      const { socket, port } = await openOf(p);
+      const seen = told(socket);
+      port.postMessage({ type: "close", code: 1006, reason: "", clean: false, error: false });
+      await once(socket, "close");
+      await settle();
+      expect(seen).toEqual(['close 1006 "" false (state 3)']);
+      expect(socket.readyState).toBe(3);
+      expect(kept(p)).toEqual([]);
+    });
+    it("tells an error before a close that is not clean when the editor's side says nothing of it, as one from before does not", async () => {
+      const p = pageAt();
+      const { socket, port } = await openOf(p);
+      const seen = told(socket);
+      port.postMessage({ type: "close", code: 1006, reason: "", clean: false });
+      await once(socket, "close");
+      expect(seen).toEqual(["error (state 3)", 'close 1006 "" false (state 3)']);
+    });
+    it("takes nothing but false for it: anything else is as if nothing was said, and an error is told", async () => {
+      const p = pageAt();
+      for (const error of [undefined, null, true, 0, "", "false", NaN, [], {}, [false], new Boolean(false)]) {
+        const { socket, port } = await openOf(p);
+        const seen = told(socket);
+        port.postMessage({ type: "close", code: 1006, reason: "", clean: false, error });
+        await once(socket, "close");
+        expect(seen, String(JSON.stringify(error))).toEqual(["error (state 3)", 'close 1006 "" false (state 3)']);
+      }
+    });
+    it("tells no error with a clean close, whatever is said of one", async () => {
+      const p = pageAt();
+      for (const error of [false, true, undefined]) {
+        const { socket, port } = await openOf(p);
+        const seen = told(socket);
+        port.postMessage({ type: "close", code: 1000, reason: "", clean: true, error });
+        await once(socket, "close");
+        await settle();
+        expect(seen, String(error)).toEqual(['close 1000 "" true (state 3)']);
+      }
+    });
+    it("tells the close alone with the code and the reason it was given, also after the page's own close()", async () => {
+      const p = pageAt();
+      const { socket, port } = await openOf(p);
+      const seen = told(socket);
+      socket.close(1000);
+      expect(socket.readyState).toBe(2);
+      port.postMessage({ type: "close", code: 1006, reason: "", clean: false, error: false });
+      await once(socket, "close");
+      await settle();
+      expect(seen).toEqual(['close 1006 "" false (state 3)']);
+    });
+    it("tells an error all the same for a socket the page was never told is open: one that is connecting, and one the page closed while it was", async () => {
+      const p = pageAt();
+      const connecting = socketOf(p);
+      const seen = told(connecting.socket);
+      connecting.port.postMessage({ type: "close", code: 1006, reason: "", clean: false, error: false });
+      await once(connecting.socket, "close");
+      expect(seen).toEqual(["error (state 3)", 'close 1006 "" false (state 3)']);
+      // The editor's side had the connection open before it heard of the page's close(): its open is not for the page.
+      const given = socketOf(p);
+      const then = told(given.socket);
+      given.socket.close();
+      given.port.postMessage({ type: "open", protocol: "", features: ["close-no-code", "close-no-error"] });
+      given.port.postMessage({ type: "close", code: 1006, reason: "", clean: false, error: false });
+      await once(given.socket, "close");
+      expect(then).toEqual(["error (state 3)", 'close 1006 "" false (state 3)']);
+    });
+    it("calls no handler of error set by name for such a close, and the handler of close once", async () => {
+      const p = pageAt();
+      const { socket, port } = await openOf(p);
+      const seen: string[] = [];
+      socket.onerror = () => seen.push("onerror");
+      socket.onclose = (e) => seen.push(`onclose ${e.code} ${e.wasClean}`);
+      port.postMessage({ type: "close", code: 1006, reason: "", clean: false, error: false });
+      await once(socket, "close");
+      await settle();
+      expect(seen).toEqual(["onclose 1006 false"]);
+    });
     it("gives the events with the classes and fields of a browser's own", async () => {
       const p = pageAt();
       const { socket, port } = socketOf(p, "ws://localhost:5173/hmr");

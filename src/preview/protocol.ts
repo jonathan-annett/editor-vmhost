@@ -35,8 +35,9 @@
 // version: a browser may hold an older script, and an editor's tab that was
 // open before an update shows pages that load a newer one. So these messages
 // only ever gain: what is valid stays valid and means what it meant, a field
-// that came later may be absent, and the script sends a form that came later
-// only to an editor that said it takes it (`features`, on the open message).
+// that came later may be absent and then means what was done before it, and
+// the script sends a form that came later only to an editor that said it
+// takes it (`features`, on the open message).
 //
 // This file is the wire format, shared in spirit with public/vm/*.js (plain
 // scripts, served as they are). It imports nothing.
@@ -155,16 +156,30 @@ export type SocketUp = { type: "send"; data: string | ArrayBuffer } | { type: "c
  * from before it does not look at it. It names what this editor takes or says beyond the first form of these
  * messages (`SOCKET_FEATURES`). A script takes an absent list as an empty one, and a name it does not know as
  * nothing.
+ *
+ * `error` on the close message came later too (the feature "close-no-error"), and is only ever `false`, on a close
+ * that is not clean: there is no error to tell the page before this close, because the connection did not fail. It
+ * was open and ended with no goodbye from the server, or with none in answer to the page's in time, and a browser
+ * tells a page of that with a close event alone. Absent, it means what a close that is not clean always meant: the
+ * connection failed, and the page is told an error and then the close. So a script from before it tells an error
+ * before every close that is not clean, as it always did, and the script of now does the same when an editor from
+ * before it says only `clean`. A script takes nothing but `false` for it, and looks at it only when the close is
+ * not clean and the page was told that the socket is open.
  */
-export type SocketDown = { type: "open"; protocol: string; features?: string[] } | { type: "message"; data: string | ArrayBuffer } | { type: "close"; code: number; reason: string; clean: boolean };
+export type SocketDown =
+  | { type: "open"; protocol: string; features?: string[] }
+  | { type: "message"; data: string | ArrayBuffer }
+  | { type: "close"; code: number; reason: string; clean: boolean; error?: false };
 
 /**
  * What the editor's side takes or says beyond the first form of the socket's messages, as it tells the page's
  * script when a socket opens. A name is added here with what it stands for, and none is ever taken away or given
  * another meaning.
- *   "close-no-code"  a goodbye from the page with neither code nor reason (`{ type: "close" }`) is taken.
+ *   "close-no-code"   a goodbye from the page with neither code nor reason (`{ type: "close" }`) is taken.
+ *   "close-no-error"  a close that is not clean says so when there is no error to tell the page (`error: false`).
+ *                     A script need not look for this name: the close message says it itself, or does not.
  */
-export const SOCKET_FEATURES: readonly string[] = ["close-no-code"];
+export const SOCKET_FEATURES: readonly string[] = ["close-no-code", "close-no-error"];
 
 /** WebSockets open at once, over all pages of the preview. */
 export const MAX_SOCKETS = 32;

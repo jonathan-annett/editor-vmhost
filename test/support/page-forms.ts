@@ -20,6 +20,14 @@ export const PAGE_FORMS: [string, PageForm][] = [
   ["the file that is served", (win) => void new Function("window", "console", "location", "navigator", SERVED)(win, win.console, win.location, win.navigator)],
 ];
 
+/**
+ * The script as the first release that could be used served it (v0.1.1), kept as it was: a browser may still hold
+ * it (the preview's service worker keeps the script for when there is no network), so the editor's side of now
+ * must serve it as it was served then. It has the faults that have since been put right, and is run only for that.
+ */
+export const RELEASED_FILE = join(import.meta.dirname, "ws-script-v0.1.1.js");
+export const RELEASED_FORM: PageForm = (win) => void new Function("window", "console", "location", "navigator", readFileSync(RELEASED_FILE, "utf8"))(win, win.console, win.location, win.navigator);
+
 /** What the page's script hands its service worker. */
 export interface Posted {
   message: { type: string; socket: { port: number; path: string; protocols: string[] } };
@@ -146,12 +154,15 @@ export const connectLocal: BoxConnect = (port) =>
  * until the connection is made, "goodbye first" holds back the connection
  * until the page has said something.
  *
- * `age` makes one side behave as it did before a goodbye could have no code
- * (the script and the editor's code are not always of one version):
- * "an older editor" does not say what it takes when a socket opens, and
- * drops a socket whose goodbye has no code, as its check of what a page
- * sends did; "an older script" is not told what the editor takes, so the
- * script says what one from before said: always a code.
+ * `age` makes one side behave as it did in the first form of the socket's
+ * messages (the script and the editor's code are not always of one version):
+ * "an older editor" does not say what it takes when a socket opens, drops a
+ * socket whose goodbye has no code, as its check of what a page sends did,
+ * and says of a close only whether it was clean; "an older script" is not
+ * told what the editor takes, so the script says what one from before said
+ * (always a code), and is not told that a close has no error to tell, which
+ * one from before does not look at. (The script of the first release itself
+ * is RELEASED_FORM.)
  */
 export function editorFor(connect: BoxConnect = connectLocal, order?: "connection first" | "goodbye first", age?: "an older editor" | "an older script") {
   const ports = new Set<MessagePort>();
@@ -179,6 +190,7 @@ export function editorFor(connect: BoxConnect = connectLocal, order?: "connectio
           },
           (down, list) => {
             if (age && down.type === "open") return back.postMessage({ type: "open", protocol: down.protocol });
+            if (age && down.type === "close") return back.postMessage({ type: "close", code: down.code, reason: down.reason, clean: down.clean });
             back.postMessage(down, list ?? []);
           },
           () => {

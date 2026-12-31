@@ -212,11 +212,24 @@ export const behaviours = {
     conn.close(query.has("code") ? Number(query.get("code")) : undefined, query.get("reason") ?? "");
     return {};
   },
-  // Ends the connection with no goodbye: at once, or at the first message; or resets it.
+  // Ends the connection with no goodbye: at once, or at the first message, or at the client's goodbye, or in the
+  // middle of a frame; or resets it.
   "/drop": (conn, query) => {
     if (query.get("after") === "message") return { message: () => conn.drop() };
-    if (query.get("how") === "reset") conn.socket.resetAndDestroy();
-    else conn.drop();
+    if (query.get("after") === "close") return { close: () => conn.drop() };
+    if (query.get("at") === "frame") {
+      // The head of a text of five bytes, and two of them.
+      conn.raw(Buffer.from([0x81, 5, 65, 66]));
+      conn.socket.end();
+      return {};
+    }
+    // A reset can take with it what the client has not read yet, the handshake's answer too: the client is seen to
+    // have that, by its answer to a ping, before the connection is reset.
+    if (query.get("how") === "reset") {
+      conn.ping("before the reset");
+      return { pong: () => conn.socket.resetAndDestroy() };
+    }
+    conn.drop();
     return {};
   },
   // Hears the client's goodbye and says nothing.

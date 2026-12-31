@@ -95,12 +95,14 @@ function fakeServer(opts: { answer?: (head: string) => Promise<string | Uint8Arr
       await more();
     }
   }
-  return { stream, send, handshake, frame, hangUp: () => toClient.close() };
+  return { stream, send, handshake, frame, hangUp: () => toClient.close(), reset: () => toClient.error(new Error("ECONNRESET")) };
 }
 
 /** A client on `server`, with what it reported, and a way to wait for a report. */
 function client(server: ReturnType<typeof fakeServer>, over: { protocols?: string[]; timeoutMs?: number; maxMessage?: number } = {}) {
   const seen: unknown[] = [];
+  /** Whether each close was a failure, as the client said. */
+  const failed: boolean[] = [];
   let wake: (() => void) | null = null;
   const note = (x: unknown) => {
     seen.push(x);
@@ -109,13 +111,13 @@ function client(server: ReturnType<typeof fakeServer>, over: { protocols?: strin
   const socket = runWebSocket(
     server.stream,
     { host: "localhost:8000", path: "/ws?x=1", protocols: over.protocols ?? [], origin: "http://localhost:8000", timeoutMs: over.timeoutMs, maxMessage: over.maxMessage },
-    { onOpen: (protocol) => note({ open: protocol }), onMessage: (data) => note({ message: data }), onClose: (code, reason, clean) => note({ close: code, reason, clean }) },
+    { onOpen: (protocol) => note({ open: protocol }), onMessage: (data) => note({ message: data }), onClose: (code, reason, clean, wasFailure) => (failed.push(wasFailure), note({ close: code, reason, clean })) },
   );
   const until = async (count: number) => {
     while (seen.length < count) await new Promise<void>((r) => (wake = r));
     return seen;
   };
-  return { socket, seen, until };
+  return { socket, seen, failed, until };
 }
 
 describe("the WebSocket client", () => {
@@ -270,6 +272,109 @@ describe("the WebSocket client", () => {
     c.socket.abort();
     await new Promise((r) => setTimeout(r, 10));
     expect(c.seen.length).toBe(2);
+  });
+
+  // What a browser tells a page an error for, and what not (Chrome's own, in npm run check:ws and by hand).
+  describe("says of an ending that is not clean whether the connection failed", () => {
+    afterEach(() => vi.useRealTimers());
+    const open = async (over?: Parameters<typeof client>[1]) => {
+      const server = fakeServer();
+      const c = client(server, over);
+      await server.handshake();
+      await c.until(1);
+      return { server, c };
+    };
+    const last = async (c: ReturnType<typeof client>, n: number) => [(await c.until(n))[n - 1], c.failed];
+    const ended = [{ close: 1006, reason: "", clean: false }, [false]];
+    const failure = [{ close: 1006, reason: "", clean: false }, [true]];
+
+    it("not failed: a connection that was open and ends with no goodbye", async () => {
+      const { server, c } = await open();
+      server.hangUp();
+      expect(await last(c, 2)).toEqual(ended);
+    });
+    it("not failed: one that ends after messages, in the middle of a frame, or of a message in pieces", async () => {
+      for (const before of [serverFrame(0x81, "whole"), new Uint8Array([0x81, 5, 65, 66]), new Uint8Array([0x81]), new Uint8Array([0x82, 126, 1]), new Uint8Array([0x82, 127, 0, 0]), serverFrame(0x01, "a piece")]) {
+        const { server, c } = await open();
+        server.send(before);
+        server.hangUp();
+        while (!c.failed.length) await c.until(c.seen.length + 1);
+        expect([c.seen.at(-1), c.failed], String(before.slice(0, 4))).toEqual(ended);
+      }
+    });
+    it("not failed: one that breaks (the server reset it), at once or in the middle of a frame", async () => {
+      for (const before of [null, new Uint8Array([0x81, 5, 65])]) {
+        const { server, c } = await open();
+        if (before) server.send(before);
+        // The bytes are taken first: a stream that breaks gives up what it still held.
+        await new Promise((r) => setTimeout(r, 5));
+        server.reset();
+        expect(await last(c, 2)).toEqual(ended);
+      }
+    });
+    it("not failed: one the server ends at our goodbye, with none of its own", async () => {
+      const { server, c } = await open();
+      c.socket.close(1000);
+      expect((await server.frame())!.opcode).toBe(8);
+      server.hangUp();
+      expect(await last(c, 2)).toEqual(ended);
+    });
+    it("not failed: a goodbye of ours that the server never answers", async () => {
+      const { c } = await open();
+      vi.useFakeTimers();
+      c.socket.close(1000);
+      await vi.advanceTimersByTimeAsync(3100);
+      expect([c.seen[1], c.failed]).toEqual(ended);
+    });
+    it("not failed, and clean: a goodbye from both", async () => {
+      const { server, c } = await open();
+      server.send(closeFrame(1000));
+      expect(await last(c, 2)).toEqual([{ close: 1000, reason: "", clean: true }, [false]]);
+    });
+    it("failed: a connection that ends, or breaks, before the server has answered", async () => {
+      for (const how of ["hangUp", "reset"] as const) {
+        const server = fakeServer({ answer: () => "HTTP/1.1 101 Switching" });
+        const c = client(server);
+        await server.handshake();
+        server[how]();
+        expect(await last(c, 1), how).toEqual(failure);
+      }
+    });
+    it("failed: an answer that is not a WebSocket's, and none in time", async () => {
+      const refused = fakeServer({ answer: () => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n" });
+      const c = client(refused);
+      await refused.handshake();
+      expect(await last(c, 1)).toEqual(failure);
+      const late = client(fakeServer({ answer: () => "" }), { timeoutMs: 20 });
+      expect(await last(late, 1)).toEqual(failure);
+    });
+    it("failed: a server that breaks the protocol or sends too much, also after our goodbye", async () => {
+      for (const [bytes, code, closing] of [
+        [serverFrame(0xc1, "x"), 1002, false],
+        [serverFrame(0x81, new Uint8Array([0xff])), 1007, false],
+        [serverFrame(0x82, new Uint8Array(65)), 1009, false],
+        [serverFrame(0x88, new Uint8Array([3])), 1002, false],
+        [serverFrame(0xc1, "x"), 1002, true],
+      ] as const) {
+        const { server, c } = await open({ maxMessage: 64 });
+        if (closing) c.socket.close(1000);
+        server.send(bytes);
+        await c.until(2);
+        expect([(c.seen[1] as { close: number; clean: boolean }).close, (c.seen[1] as { clean: boolean }).clean, c.failed], `${code} ${closing}`).toEqual([code, false, [true]]);
+      }
+    });
+    it("failed: close() before it is open, and abort() at any time", async () => {
+      const early = client(fakeServer());
+      early.socket.close();
+      expect([early.seen, early.failed]).toEqual([[{ close: 1006, reason: "", clean: false }], [true]]);
+      const { c } = await open();
+      c.socket.abort();
+      expect([c.seen[1], c.failed]).toEqual(failure);
+      const closing = await open();
+      closing.c.socket.close(1000);
+      closing.c.socket.abort();
+      expect([closing.c.seen[1], closing.c.failed]).toEqual(failure);
+    });
   });
 
   it("refuses an answer that is not a WebSocket's, without opening", async () => {
@@ -562,7 +667,7 @@ describe("serving a page's socket", () => {
 
     it("tells the page's script, when the socket opens, that a goodbye with no code is taken", async () => {
       const { out } = await opened();
-      expect(out.down[0]).toEqual({ type: "open", protocol: "", features: ["close-no-code"] });
+      expect(out.down[0]).toEqual({ type: "open", protocol: "", features: ["close-no-code", "close-no-error"] });
       expect(SOCKET_FEATURES).toContain("close-no-code");
     });
 
@@ -591,7 +696,8 @@ describe("serving a page's socket", () => {
       await vi.advanceTimersByTimeAsync(2900);
       expect(out.down.length).toBe(1);
       await vi.advanceTimersByTimeAsync(200);
-      expect(out.down[1]).toEqual({ type: "close", code: 1006, reason: "", clean: false });
+      // No answer is no failure: the page is told no error, as by a browser after its longer wait.
+      expect(out.down[1]).toEqual({ type: "close", code: 1006, reason: "", clean: false, error: false });
       vi.useRealTimers();
       expect((await server.frame())!.payload.length).toBe(0);
     });
@@ -630,6 +736,111 @@ describe("serving a page's socket", () => {
         served.up(bad);
         expect((await out.until(2))[1], JSON.stringify(bad)).toEqual({ type: "close", code: 1006, reason: "", clean: false });
       }
+    });
+  });
+
+  // A browser tells a page an error before a close only when the connection failed. The close message says when
+  // there is none to tell (`error: false`), and says nothing otherwise, which is what it always said: a script
+  // from before this tells an error before every close that is not clean.
+  describe("a close that is not clean, and whether the page is to be told an error", () => {
+    afterEach(() => vi.useRealTimers());
+    const opened = async () => {
+      const server = fakeServer();
+      const out = collect();
+      let done = 0;
+      const served = serveSocket({ port: 3000, path: "/", protocols: [] }, async () => server.stream, out.push, () => done++);
+      await server.handshake();
+      await out.until(1);
+      return { server, out, served, done: () => done };
+    };
+    const noError = { type: "close", code: 1006, reason: "", clean: false, error: false };
+    const anError = { type: "close", code: 1006, reason: "", clean: false };
+
+    it("names it when the socket opens, among what this side says beyond the first form of the messages", async () => {
+      const { out } = await opened();
+      expect((out.down[0] as { features?: string[] }).features).toContain("close-no-error");
+    });
+    it("says there is no error to tell when a connection that was open ends with no goodbye: at once, in a frame, or reset", async () => {
+      for (const how of ["hangUp", "half a frame", "reset"] as const) {
+        const { server, out, done } = await opened();
+        if (how === "half a frame") server.send(new Uint8Array([0x81, 5, 65]));
+        await new Promise((r) => setTimeout(r, 5));
+        if (how === "reset") server.reset();
+        else server.hangUp();
+        expect((await out.until(2))[1], how).toEqual(noError);
+        expect(Object.keys(out.down[1]!)).toEqual(["type", "code", "reason", "clean", "error"]);
+        expect(done()).toBe(1);
+      }
+    });
+    it("says so too when the server ends the connection at the page's goodbye, or never answers it", async () => {
+      const gone = await opened();
+      gone.served.up({ type: "close", code: 1000, reason: "" });
+      await gone.server.frame();
+      gone.server.hangUp();
+      expect((await gone.out.until(2))[1]).toEqual(noError);
+      const deaf = await opened();
+      vi.useFakeTimers();
+      deaf.served.up({ type: "close", code: 3000, reason: "why" });
+      await vi.advanceTimersByTimeAsync(3100);
+      expect(deaf.out.down[1]).toEqual(noError);
+    });
+    it("says nothing of an error on a clean close, nor on any close of a connection that failed", async () => {
+      const said: [string, SocketDown][] = [];
+      const clean = await opened();
+      clean.server.send(closeFrame(1000));
+      said.push(["a goodbye", (await clean.out.until(2))[1]!]);
+      const broke = await opened();
+      broke.server.send(serverFrame(0xc1, "x"));
+      said.push(["a frame that breaks the protocol", (await broke.out.until(2))[1]!]);
+      const hostile = await opened();
+      hostile.served.up({ type: "send", data: 5 });
+      said.push(["a page that sends what a WebSocket could not", (await hostile.out.until(2))[1]!]);
+      const dropped = await opened();
+      dropped.served.drop();
+      said.push(["a page that went away", (await dropped.out.until(2))[1]!]);
+      const unanswered = fakeServer({ answer: () => "HTTP/1.1 404 Not Found\r\n\r\n" });
+      const out404 = collect();
+      serveSocket({ port: 3000, path: "/", protocols: [] }, async () => unanswered.stream, out404.push, () => {});
+      await unanswered.handshake();
+      said.push(["an answer that is not a WebSocket's", (await out404.until(1))[0]!]);
+      const cut = fakeServer({ answer: () => "HTTP/1.1 101" });
+      const outCut = collect();
+      serveSocket({ port: 3000, path: "/", protocols: [] }, async () => cut.stream, outCut.push, () => {});
+      await cut.handshake();
+      cut.hangUp();
+      said.push(["a connection that ends before the server has answered", (await outCut.until(1))[0]!]);
+      const none = collect();
+      serveSocket({ port: 3000, path: "/", protocols: [] }, () => Promise.reject(new Error("ECONNREFUSED")), none.push, () => {});
+      said.push(["a port on which nothing listens", (await none.until(1))[0]!]);
+      const nobox = collect();
+      serveSocket({ port: 3000, path: "/", protocols: [] }, null, nobox.push, () => {});
+      said.push(["no box", (await nobox.until(1))[0]!]);
+      const bad = collect();
+      serveSocket({ port: 0, path: "/", protocols: [] }, async () => fakeServer().stream, bad.push, () => {});
+      said.push(["a request that is refused", (await bad.until(1))[0]!]);
+      for (const [what, close] of said) expect("error" in close, what).toBe(false);
+      expect(said.slice(1).map(([, close]) => close)).toEqual(said.slice(1).map(() => anError));
+    });
+    it("says nothing of an error for a message over the bound: the page is told an error and 1009", async () => {
+      const server = fakeServer();
+      const out = collect();
+      serveSocket({ port: 3000, path: "/", protocols: [] }, async () => server.stream, out.push, () => {});
+      await server.handshake();
+      await out.until(1);
+      server.send(new Uint8Array([0x82, 127, 0, 0, 0, 1, 0, 0, 0, 0]));
+      const close = (await out.until(2))[1]!;
+      expect(close).toEqual({ type: "close", code: 1009, reason: "message too big", clean: false });
+      expect("error" in close).toBe(false);
+    });
+    it("says nothing of an error when a page that closed while connecting is given up with the handshake", async () => {
+      vi.useFakeTimers();
+      const down: SocketDown[] = [];
+      const silent: ByteDuplex = { readable: new ReadableStream<Uint8Array>(), writable: new WritableStream<Uint8Array>() };
+      const served = serveSocket({ port: 3000, path: "/", protocols: [] }, async () => silent, (m) => void down.push(m), () => {});
+      served.up({ type: "close", code: 1000, reason: "" });
+      await vi.advanceTimersByTimeAsync(10100);
+      expect(down).toEqual([anError]);
+      expect("error" in down[0]!).toBe(false);
     });
   });
 
