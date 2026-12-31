@@ -178,7 +178,7 @@ export function installPage(win: PageWindow): void {
     #protocol = "";
     #sends: Promise<unknown> = Promise.resolve();
     #on: Record<string, Handler> = { open: null, message: null, error: null, close: null };
-    #binaryType: unknown = "blob";
+    #binaryType: "blob" | "arraybuffer" = "blob";
 
     constructor(url: string | URL, protocols: string | string[] = []) {
       // An address must be given, whatever it is: undefined is the address "undefined", and none at all is refused.
@@ -249,11 +249,14 @@ export function installPage(win: PageWindow): void {
     get bufferedAmount(): number {
       return 0;
     }
-    get binaryType(): unknown {
+    get binaryType(): string {
       return this.#binaryType;
     }
     set binaryType(value: unknown) {
-      this.#binaryType = value;
+      if (!(#state in this)) throw new TypeError("Illegal invocation");
+      // An attribute of an enumeration: the value is made text, and one that is neither of the two is ignored.
+      const kind = text(value);
+      if (kind === "blob" || kind === "arraybuffer") this.#binaryType = kind;
     }
 
     send(given: unknown): void {

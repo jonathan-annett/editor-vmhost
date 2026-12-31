@@ -495,6 +495,150 @@ describe.each(PAGE_FORMS)("the page's WebSocket (%s)", (_form, form) => {
       const { get, set } = Object.getOwnPropertyDescriptor(p.WebSocket.prototype, "binaryType")!;
       expect([get!.call(a), thrown(() => get!.call({})), thrown(() => set!.call({}, "blob")), thrown(() => p.WebSocket.prototype.binaryType)].map((x) => (x instanceof TypeError ? "TypeError" : x))).toEqual(["arraybuffer", "TypeError", "TypeError", "TypeError"]);
     });
+    // An attribute of an enumeration (Web IDL): what is given is made text, and a text that is not of the
+    // enumeration is ignored, with no error.
+    it("makes what binaryType is given text, and keeps the value it had when that is neither blob nor arraybuffer", () => {
+      const p = pageAt();
+      const { socket } = socketOf(p);
+      const ignored = [5, null, undefined, true, "", "ArrayBuffer", "BLOB", "blob ", " arraybuffer", "nodebuffer", "text", {}, [], ["blob", "arraybuffer"], new String("Blob"), { toString: () => "nodebuffer" }, Blob];
+      for (const before of ["blob", "arraybuffer"]) {
+        for (const value of ignored) {
+          socket.binaryType = before as BinaryType;
+          expect(thrown(() => ((socket as { binaryType: unknown }).binaryType = value)), String(value)).toBeNull();
+          expect(socket.binaryType, `${before}, then ${String(value)}`).toBe(before);
+        }
+      }
+      const taken: [unknown, string][] = [
+        ["arraybuffer", "arraybuffer"],
+        ["blob", "blob"],
+        [{ toString: () => "arraybuffer" }, "arraybuffer"],
+        [{ toString: () => "arraybuffer", valueOf: () => "blob" }, "arraybuffer"],
+        [{ [Symbol.toPrimitive]: () => "arraybuffer", toString: () => "blob" }, "arraybuffer"],
+        [new String("arraybuffer"), "arraybuffer"],
+        [["blob"], "blob"],
+      ];
+      for (const [value, kind] of taken) {
+        socket.binaryType = kind === "blob" ? "arraybuffer" : "blob";
+        (socket as { binaryType: unknown }).binaryType = value;
+        expect(socket.binaryType).toBe(kind);
+        // What is kept is the text, not what was given.
+        expect(typeof socket.binaryType).toBe("string");
+      }
+    });
+    it("lets through what making binaryType's value text throws, and the value stays as it was", () => {
+      const p = pageAt();
+      const { socket } = socketOf(p);
+      const set = (value: unknown) => thrown(() => ((socket as { binaryType: unknown }).binaryType = value));
+      const error = new RangeError("thrown by the page");
+      for (const before of ["blob", "arraybuffer"] as const) {
+        socket.binaryType = before;
+        expect(set(Symbol("arraybuffer"))).toBeInstanceOf(TypeError);
+        expect(set(Object.create(null))).toBeInstanceOf(TypeError);
+        expect(
+          set({
+            toString() {
+              throw error;
+            },
+          }),
+        ).toBe(error);
+        expect(socket.binaryType).toBe(before);
+      }
+      // Asked for its text once, and not at all by something that is no socket.
+      let asked = 0;
+      const counted = { toString: () => (asked++, "arraybuffer") };
+      (socket as { binaryType: unknown }).binaryType = counted;
+      expect(asked).toBe(1);
+      const { set: setter } = Object.getOwnPropertyDescriptor(p.WebSocket.prototype, "binaryType")!;
+      expect(thrown(() => setter!.call({}, counted))).toBeInstanceOf(TypeError);
+      expect(thrown(() => setter!.call(p.WebSocket.prototype, counted))).toBeInstanceOf(TypeError);
+      expect(asked).toBe(1);
+    });
+    it("takes binaryType in every state of the socket, and ignores what it does not know in each", async () => {
+      const p = pageAt();
+      const { socket, port } = socketOf(p);
+      const sets = () => {
+        const seen: unknown[] = [socket.readyState];
+        for (const value of ["arraybuffer", "nodebuffer", "blob", 5, "arraybuffer", null]) {
+          (socket as { binaryType: unknown }).binaryType = value;
+          seen.push(socket.binaryType);
+        }
+        socket.binaryType = "blob";
+        return seen;
+      };
+      const each = (state: number) => [state, "arraybuffer", "arraybuffer", "blob", "blob", "arraybuffer", "arraybuffer"];
+      expect(sets()).toEqual(each(0));
+      const open = once(socket, "open");
+      port.postMessage({ type: "open", protocol: "" });
+      await open;
+      expect(sets()).toEqual(each(1));
+      socket.close();
+      expect(sets()).toEqual(each(2));
+      const close = once(socket, "close");
+      port.postMessage({ type: "close", code: 1000, reason: "", clean: true });
+      await close;
+      expect(sets()).toEqual(each(3));
+      // A socket that never had a port (no service worker in charge) is no other.
+      const alone = new (pageAt(undefined, false).WebSocket)("/ws");
+      (alone as { binaryType: unknown }).binaryType = "nodebuffer";
+      expect(alone.binaryType).toBe("blob");
+      alone.binaryType = "arraybuffer";
+      (alone as { binaryType: unknown }).binaryType = "text";
+      expect(alone.binaryType).toBe("arraybuffer");
+      await once(alone, "close");
+    });
+    it("gives bytes as the kind binaryType names when the message is given to the page, and a value that was ignored changes none", async () => {
+      const p = pageAt();
+      const { socket, port } = await openOf(p);
+      const got: unknown[] = [];
+      // Set in a listener of a message: the message itself is as it was made, for this listener and the next; the one after it is of the new kind.
+      const plan: unknown[] = ["arraybuffer", "nodebuffer", "blob", "ARRAYBUFFER", 7, "arraybuffer", undefined];
+      socket.addEventListener("message", (e) => {
+        got.push(e.data);
+        if (plan.length) (socket as { binaryType: unknown }).binaryType = plan.shift();
+      });
+      socket.addEventListener("message", (e) => got.push(e.data));
+      // All on their way before the page hears of the first.
+      for (let n = 1; n <= 8; n++) port.postMessage({ type: "message", data: new Uint8Array(n).buffer });
+      while (got.length < 16) await once(socket, "message");
+      const kinds = [];
+      for (let i = 0; i < got.length; i += 2) kinds.push(`${(got[i] as object).constructor.name} of ${(got[i] as Blob).size ?? (got[i] as ArrayBuffer).byteLength}${got[i] === got[i + 1] ? "" : ", and another for the next listener"}`);
+      expect(kinds).toEqual(["Blob of 1", "ArrayBuffer of 2", "ArrayBuffer of 3", "Blob of 4", "Blob of 5", "Blob of 6", "ArrayBuffer of 7", "ArrayBuffer of 8"]);
+      // Text is text whatever is set.
+      port.postMessage({ type: "message", data: "text" });
+      await once(socket, "message");
+      expect(got.at(-1)).toBe("text");
+    });
+    // A field of a page's class is a property of the object itself, so it hides the accessor and never reaches it:
+    // the socket's own value is not the field's. A browser's own does the same (npm run check:ws).
+    it("is not told by a field named binaryType of a page's class that extends it: the socket's own value decides what bytes come as", async () => {
+      const p = pageAt();
+      class Mine extends p.WebSocket {
+        binaryType: BinaryType = "arraybuffer";
+      }
+      const socket = new Mine("/ws");
+      const { port } = p.posted.at(-1) as Posted;
+      ports.push(port);
+      const { get, set } = Object.getOwnPropertyDescriptor(p.WebSocket.prototype, "binaryType")!;
+      expect([Object.getOwnPropertyDescriptor(socket, "binaryType"), socket.binaryType, get!.call(socket)]).toEqual([{ value: "arraybuffer", writable: true, enumerable: true, configurable: true }, "arraybuffer", "blob"]);
+      const open = once(socket, "open");
+      port.postMessage({ type: "open", protocol: "" });
+      await open;
+      const got: unknown[] = [];
+      socket.addEventListener("message", (e) => got.push((e.data as object).constructor.name));
+      port.postMessage({ type: "message", data: new ArrayBuffer(3) });
+      await once(socket, "message");
+      // The field takes anything, as any property does, and the socket's own is past it.
+      (socket as { binaryType: unknown }).binaryType = "nodebuffer";
+      expect([socket.binaryType, get!.call(socket)]).toEqual(["nodebuffer", "blob"]);
+      set!.call(socket, "arraybuffer");
+      socket.binaryType = "blob";
+      port.postMessage({ type: "message", data: new ArrayBuffer(3) });
+      await once(socket, "message");
+      expect(got).toEqual(["Blob", "ArrayBuffer"]);
+      // With the field taken away the socket's own shows again.
+      delete (socket as { binaryType?: unknown }).binaryType;
+      expect(socket.binaryType).toBe("arraybuffer");
+    });
     // The goodbye for a page that leaves is the script's alone: a page that could call it would end a socket for the
     // editor without being told.
     it("has nothing of its own that a page can call", () => {

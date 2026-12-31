@@ -976,8 +976,7 @@ export const scenarios = [
   },
   {
     name: "binaryType takes only blob and arraybuffer",
-    expect: "fault",
-    why: 'the preview\'s WebSocket keeps whatever a page puts there ("nodebuffer", "text", 5), and then gives bytes as Blobs; a browser ignores a value it does not know and keeps the old one',
+    expect: "same",
     inNode: { why: "Node's own WebSocket goes back to blob", own: [made("/echo"), opened, { note: "after arraybuffer, then nodebuffer: arraybuffer" }, message("ArrayBuffer of 3 bytes #ee64869a"), closed(1000, "", true)] },
     run: (env) =>
       session(env, "/echo", async (socket, w) => {
@@ -988,6 +987,229 @@ export const scenarios = [
         await w.messages(1);
         socket.close(1000);
       }),
+  },
+  {
+    name: "binaryType makes what it is given text, and a value that is then neither blob nor arraybuffer changes nothing",
+    expect: "same",
+    inNode: {
+      why: "Node's own WebSocket goes back to blob for anything but the two texts themselves, and makes nothing text",
+      own: [
+        "a number: from blob ok, blob; from arraybuffer ok, arraybuffer",
+        "null: from blob ok, blob; from arraybuffer ok, arraybuffer",
+        "undefined: from blob ok, blob; from arraybuffer ok, arraybuffer",
+        "true: from blob ok, blob; from arraybuffer ok, arraybuffer",
+        "no text: from blob ok, blob; from arraybuffer ok, arraybuffer",
+        "ArrayBuffer: from blob ok, blob; from arraybuffer ok, arraybuffer",
+        "BLOB: from blob ok, blob; from arraybuffer ok, arraybuffer",
+        "blob and a space: from blob ok, blob; from arraybuffer ok, arraybuffer",
+        "nodebuffer: from blob ok, blob; from arraybuffer ok, arraybuffer",
+        "an object: from blob ok, blob; from arraybuffer ok, arraybuffer",
+        "the class Blob: from blob ok, blob; from arraybuffer ok, arraybuffer",
+        "arraybuffer: from blob ok, arraybuffer; from arraybuffer ok, arraybuffer",
+        "blob: from blob ok, blob; from arraybuffer ok, blob",
+        "an object whose toString gives arraybuffer: from blob ok, arraybuffer; from arraybuffer ok, arraybuffer",
+        "an object whose toString gives blob: from blob ok, blob; from arraybuffer ok, blob",
+        "an object whose toString gives arraybuffer and whose valueOf gives blob: from blob ok, arraybuffer; from arraybuffer ok, arraybuffer",
+        "an object that says by Symbol.toPrimitive that it is arraybuffer: from blob ok, arraybuffer; from arraybuffer ok, arraybuffer",
+        "a String of arraybuffer: from blob ok, arraybuffer; from arraybuffer ok, arraybuffer",
+        "a list of the one text blob: from blob ok, blob; from arraybuffer ok, blob",
+        "a list of both: from blob ok, blob; from arraybuffer ok, arraybuffer",
+        "a symbol: from blob TypeError: TypeError, blob; from arraybuffer TypeError: TypeError, arraybuffer",
+        "a toString that throws: from blob RangeError: RangeError, blob; from arraybuffer RangeError: RangeError, arraybuffer",
+        "an object with nothing to make text of: from blob TypeError: TypeError, blob; from arraybuffer TypeError: TypeError, arraybuffer",
+        "asked for its text: once each time it is set",
+      ],
+    },
+    run: async (env) => {
+      const socket = new env.WebSocket(env.at("/close?code=1000"));
+      const out = [];
+      let asked = 0;
+      const values = [
+        ["a number", 5],
+        ["null", null],
+        ["undefined", undefined],
+        ["true", true],
+        ["no text", ""],
+        ["ArrayBuffer", "ArrayBuffer"],
+        ["BLOB", "BLOB"],
+        ["blob and a space", "blob "],
+        ["nodebuffer", "nodebuffer"],
+        ["an object", {}],
+        ["the class Blob", Blob],
+        ["arraybuffer", "arraybuffer"],
+        ["blob", "blob"],
+        ["an object whose toString gives arraybuffer", { toString: () => (asked++, "arraybuffer") }],
+        ["an object whose toString gives blob", { toString: () => "blob" }],
+        ["an object whose toString gives arraybuffer and whose valueOf gives blob", { toString: () => "arraybuffer", valueOf: () => "blob" }],
+        ["an object that says by Symbol.toPrimitive that it is arraybuffer", { [Symbol.toPrimitive]: () => "arraybuffer", toString: () => "blob" }],
+        ["a String of arraybuffer", new String("arraybuffer")],
+        ["a list of the one text blob", ["blob"]],
+        ["a list of both", ["blob", "arraybuffer"]],
+        ["a symbol", Symbol("blob")],
+        [
+          "a toString that throws",
+          {
+            toString() {
+              throw new RangeError("thrown by the page");
+            },
+          },
+        ],
+        ["an object with nothing to make text of", Object.create(null)],
+      ];
+      for (const [name, value] of values) {
+        const from = (before) => {
+          socket.binaryType = before;
+          return `from ${before} ${tried(() => (socket.binaryType = value))}, ${socket.binaryType}`;
+        };
+        out.push(`${name}: ${from("blob")}; ${from("arraybuffer")}`);
+      }
+      out.push(`asked for its text: ${asked === 2 ? "once each time it is set" : `${asked} times for 2`}`);
+      await watch(socket).done();
+      return out;
+    },
+  },
+  {
+    name: "binaryType can be set in every state of the socket, and a value it does not know is ignored in each",
+    expect: "same",
+    inNode: {
+      why: "Node's own WebSocket goes back to blob",
+      own: [
+        made("/echo"),
+        { note: "connecting (state 0): blob, then arraybuffer: arraybuffer, then text: arraybuffer" },
+        opened,
+        { note: "open (state 1): still arraybuffer, then blob: blob, then 5: blob, then arraybuffer: arraybuffer, then ArrayBuffer: arraybuffer" },
+        message("ArrayBuffer of 4 bytes #f402b45"),
+        { note: "closing (state 2): still arraybuffer, then blob: blob, then nodebuffer: blob, then arraybuffer: arraybuffer, then null: arraybuffer" },
+        closed(1000, "", true),
+        { note: "closed (state 3): still arraybuffer, then blob: blob, then nodebuffer: blob, then arraybuffer: arraybuffer, then undefined: arraybuffer" },
+      ],
+    },
+    run: async (env) => {
+      const socket = new env.WebSocket(env.at("/echo"));
+      const w = watch(socket);
+      w.note(`made: state ${socket.readyState}, binaryType ${socket.binaryType}, protocol "${socket.protocol}", extensions "${socket.extensions}", url ${socket.url}`);
+      const set = (value) => `then ${typeof value === "string" ? value : String(value)}: ${((socket.binaryType = value), socket.binaryType)}`;
+      w.note(`connecting (state ${socket.readyState}): ${socket.binaryType}, ${set("arraybuffer")}, ${set("text")}`);
+      await w.opened();
+      w.note(`open (state ${socket.readyState}): still ${socket.binaryType}, ${set("blob")}, ${set(5)}, ${set("arraybuffer")}, ${set("ArrayBuffer")}`);
+      socket.send(pattern(4));
+      await w.messages(1);
+      socket.close(1000);
+      w.note(`closing (state ${socket.readyState}): still ${socket.binaryType}, ${set("blob")}, ${set("nodebuffer")}, ${set("arraybuffer")}, ${set(null)}`);
+      const trace = await w.done();
+      w.note(`closed (state ${socket.readyState}): still ${socket.binaryType}, ${set("blob")}, ${set("nodebuffer")}, ${set("arraybuffer")}, ${set(undefined)}`);
+      return trace;
+    },
+  },
+  {
+    name: "bytes come as the kind binaryType names when the message is given to the page: set between two messages, and set in a listener of one, for the next",
+    expect: "same",
+    inNode: {
+      why: "Node's own WebSocket goes back to blob for a value it does not know",
+      own: [
+        made("/echo"),
+        opened,
+        message("Blob of 1 bytes #50c5d1f"),
+        { note: "in a listener of the first: set to arraybuffer" },
+        message("ArrayBuffer of 2 bytes #f2766700"),
+        { note: "in a listener of the second: set to nodebuffer, and it is arraybuffer" },
+        message("ArrayBuffer of 3 bytes #ee64869a"),
+        { note: "in a listener of the third: set to blob" },
+        message("Blob of 4 bytes #f402b45"),
+        { note: "in a listener of the fourth: set to ARRAYBUFFER, and it is blob" },
+        message("Blob of 5 bytes #3b040abb"),
+        message("text between"),
+        { note: "between two messages: set to arraybuffer, then to a number, and it is arraybuffer" },
+        message("ArrayBuffer of 6 bytes #75bf060"),
+        { note: "what each listener was given, the one that set it and the one after it: a Blob and the same, an ArrayBuffer and the same, an ArrayBuffer and the same, a Blob and the same, a Blob and the same" },
+        closed(1000, "", true),
+      ],
+    },
+    run: (env) =>
+      session(env, "/echo", async (socket, w) => {
+        const given = [];
+        let n = 0;
+        const kind = (data) => (data instanceof Blob ? "a Blob" : data instanceof ArrayBuffer ? "an ArrayBuffer" : `a ${typeof data}`);
+        const setter = (e) => {
+          n++;
+          given.push(e.data);
+          if (n === 1) w.note(`in a listener of the first: set to ${(socket.binaryType = "arraybuffer")}`);
+          if (n === 2) w.note(`in a listener of the second: set to ${(socket.binaryType = "nodebuffer")}, and it is ${socket.binaryType}`);
+          if (n === 3) w.note(`in a listener of the third: set to ${(socket.binaryType = "blob")}`);
+          if (n === 4) w.note(`in a listener of the fourth: set to ${(socket.binaryType = "ARRAYBUFFER")}, and it is ${socket.binaryType}`);
+        };
+        const after = (e) => given.push(e.data);
+        socket.addEventListener("message", setter);
+        socket.addEventListener("message", after);
+        // All on their way before the page hears of the first.
+        for (const size of [1, 2, 3, 4, 5]) socket.send(pattern(size));
+        await w.messages(5);
+        // Every listener of the fifth has been called by then.
+        await turn();
+        socket.removeEventListener("message", setter);
+        socket.removeEventListener("message", after);
+        socket.send("text between");
+        await w.messages(6);
+        socket.binaryType = "arraybuffer";
+        socket.binaryType = 7;
+        w.note(`between two messages: set to arraybuffer, then to a number, and it is ${socket.binaryType}`);
+        socket.send(pattern(6));
+        await w.messages(7);
+        const pairs = [];
+        for (let i = 0; i < given.length; i += 2) pairs.push(`${kind(given[i])} and ${given[i] === given[i + 1] ? "the same" : kind(given[i + 1])}`);
+        w.note(`what each listener was given, the one that set it and the one after it: ${pairs.join(", ")}`);
+        socket.close(1000);
+      }),
+  },
+  {
+    name: "a Blob of a message is a Blob of no type and of the message's size, and bytes of none are a Blob or an ArrayBuffer of none",
+    expect: "same",
+    run: (env) =>
+      session(env, "/echo", async (socket, w) => {
+        const seen = [];
+        socket.addEventListener("message", (e) => seen.push(e.data));
+        socket.send(pattern(300));
+        socket.send(new Uint8Array(0));
+        await w.messages(2);
+        socket.binaryType = "arraybuffer";
+        socket.send(new Uint8Array(0));
+        await w.messages(3);
+        // Every listener of the third has been called by then.
+        await turn();
+        const [blob, none, buffer] = seen;
+        w.note(`a Blob: ${Object.prototype.toString.call(blob)}, ${blob.constructor === Blob ? "of the class Blob itself" : "of another class"}, type "${blob.type}", size ${blob.size}, as text ${(await blob.slice(0, 3).text()).length} characters for 3 bytes`);
+        w.note(`of no bytes: ${Object.prototype.toString.call(none)}, type "${none.type}", size ${none.size}`);
+        w.note(`of no bytes, as an ArrayBuffer: ${Object.prototype.toString.call(buffer)}, ${buffer.byteLength} bytes${buffer.resizable ? ", and it can change its size" : ""}`);
+        socket.close(1000);
+      }),
+  },
+  {
+    name: "a page's class with a field named binaryType hides the socket's own, which stays as it was and still decides what bytes come as",
+    expect: "same",
+    run: async (env) => {
+      class Mine extends env.WebSocket {
+        binaryType = "arraybuffer";
+      }
+      const socket = new Mine(env.at("/echo"));
+      const w = watch(socket);
+      const { get, set } = Object.getOwnPropertyDescriptor(env.WebSocket.prototype, "binaryType");
+      const field = () => JSON.stringify(Object.getOwnPropertyDescriptor(socket, "binaryType"));
+      w.note(`the field: ${field()}; the socket says ${socket.binaryType}, and its own, asked past the field, ${get.call(socket)}`);
+      await w.opened();
+      socket.send(pattern(3));
+      await w.messages(1);
+      socket.binaryType = "nodebuffer";
+      w.note(`set to nodebuffer: the field: ${field()}; its own ${get.call(socket)}`);
+      set.call(socket, "arraybuffer");
+      socket.binaryType = "blob";
+      w.note(`its own set to arraybuffer past the field, and the field to blob: the socket says ${socket.binaryType}, its own ${get.call(socket)}`);
+      socket.send(pattern(4));
+      await w.messages(2);
+      delete socket.binaryType;
+      w.note(`the field taken away: the socket says ${socket.binaryType}`);
+      socket.close(1000);
+      return w.done();
+    },
   },
   {
     name: "an address with a fragment is refused",

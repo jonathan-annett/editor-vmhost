@@ -236,7 +236,10 @@
       return this.#binaryType;
     }
     set binaryType(value) {
-      this.#binaryType = value;
+      if (!(#state in this)) throw new TypeError("Illegal invocation");
+      // An attribute of an enumeration: the value is made text, and one that is neither of the two is ignored.
+      const kind = text(value);
+      if (kind === "blob" || kind === "arraybuffer") this.#binaryType = kind;
     }
 
     send(given) {

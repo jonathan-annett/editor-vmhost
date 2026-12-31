@@ -20,7 +20,8 @@ socket's port played by hand. How an address is taken (against the page's own, `
 `ws`, which are the box's and which are left to the browser's own, and what is refused: no
 address, one with a fragment); what is asked of the editor, and that the editor takes it
 (`checkSocket`, `checkSocketUp`); the socket's properties, constants, `instanceof`, a class
-that extends it, a changed prototype; every kind of data given to `send()`, and what it
+that extends it, a changed prototype; what `binaryType` takes and what it ignores, in every
+state of the socket, and that bytes come as the kind it names when they are given to the page; every kind of data given to `send()`, and what it
 refuses in every state of the socket (nothing, what cannot be made text, memory that is
 shared or can change its size); `close()` and its arguments; what the script does with
 anything the other end of the port may say, also what the editor never says; a page with
@@ -88,7 +89,6 @@ the editor's side (`host.ts`, `websocket.ts`).
 | 6 | `close()` with no code: the server is told 1000, and the page's close event says 1000 | a goodbye with no code; the close event says 1005 when the server answers in kind | the script and the wire format | yes |
 | 7 | A frame from the server that breaks the protocol (reserved bits, an unknown kind, a masked frame, text that is not UTF-8, a close code that is never sent): the close event has the code the editor sent the server (1002, 1007) and the editor's own words as the reason | close 1006, no reason | the editor's side | yes |
 | 8 | A handler set by name (`onmessage = f`) that is replaced is called after listeners added since. A function that is both the handler and a listener is called once, and `onmessage = null` takes the listener off too | the handler keeps its place; the function is called twice; the listener stays | the script | yes |
-| 9 | `binaryType` keeps any value put there (`"nodebuffer"`), and then gives Blobs | ignores a value it does not know | the script | yes |
 
 ## Differences that are meant
 
