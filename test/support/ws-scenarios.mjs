@@ -101,6 +101,32 @@ const SIZES = [0, 1, 125, 126, 65535, 65536, 1024 * 1024];
 /** A turn of the page's loop: every listener of an event that has come has been called by then. */
 const turn = () => new Promise((r) => setTimeout(r, 0));
 
+/**
+ * An open socket, for what a page does with its handlers and listeners. `use` is given the socket, a way to have
+ * one message delivered that gives who was called for it, in order, and the list they are to put themselves in.
+ * What `use` gives back is the scenario's.
+ */
+export async function delivering(env, use) {
+  const socket = new env.WebSocket(env.at("/echo"));
+  const w = watch(socket);
+  const order = [];
+  let out = null;
+  if (await w.opened()) {
+    let n = 0;
+    const deliver = async () => {
+      order.length = 0;
+      socket.send("x");
+      await w.messages(++n);
+      await turn();
+      return order.join(", ") || "nobody";
+    };
+    out = await use(socket, deliver, order);
+    socket.close(1000);
+  }
+  await w.done();
+  return out;
+}
+
 // The parts of a trace, for the scenarios below that say what a browser's own WebSocket gives (`inNode`).
 const made = (path) => ({ note: `made: state 0, binaryType blob, protocol "", extensions "", url ws://localhost:PORT${path}` });
 const opened = { event: "open", class: "Event", state: 1, on: "the socket", protocol: "", extensions: "" };
@@ -780,8 +806,7 @@ export const scenarios = [
   },
   {
     name: "a handler set by name keeps its place among the listeners when it is replaced",
-    expect: "fault",
-    why: "the preview's WebSocket takes the old handler off and adds the new one at the end, so it is called after listeners that were added after it",
+    expect: "same",
     inNode: { why: "Node's own WebSocket moves the handler to the end too", own: [made("/echo"), opened, message("x"), { note: "second handler, listener" }, closed(1000, "", true)] },
     run: (env) =>
       session(env, "/echo", async (socket, w) => {
@@ -798,8 +823,7 @@ export const scenarios = [
   },
   {
     name: "one function may be both the handler set by name and a listener, and is then called twice",
-    expect: "fault",
-    why: "the preview's WebSocket adds the handler as a listener of its own, and a listener is added only once: the function is called once, and taking the handler off (onmessage = null) takes the listener off too",
+    expect: "same",
     inNode: { why: "Node's own WebSocket adds the handler as a listener too", own: [made("/echo"), opened, message("x"), { note: "called 2 times" }, message("y"), { note: "then, with the handler taken off, 1 times" }, closed(1000, "", true)] },
     run: (env) =>
       session(env, "/echo", async (socket, w) => {
@@ -819,6 +843,342 @@ export const scenarios = [
         w.note(`then, with the handler taken off, ${calls} times`);
         socket.close(1000);
       }),
+  },
+  {
+    name: "a handler taken off and set again is called last, and one set in another's stead has its place",
+    expect: "same",
+    run: (env) =>
+      delivering(env, async (socket, deliver, order) => {
+        const out = [];
+        const handler = (name) => () => order.push(name);
+        const first = handler("first handler");
+        socket.onmessage = first;
+        socket.addEventListener("message", () => order.push("listener"));
+        out.push(`set, then a listener added: ${await deliver()}; the handler is the one set ${socket.onmessage === first}`);
+        socket.onmessage = null;
+        out.push(`taken off: ${await deliver()}; the handler is ${socket.onmessage}`);
+        socket.onmessage = handler("second handler");
+        out.push(`set again: ${await deliver()}`);
+        socket.onmessage = handler("third handler");
+        out.push(`another in its stead: ${await deliver()}`);
+        socket.addEventListener("message", () => order.push("later listener"));
+        out.push(`a listener added: ${await deliver()}`);
+        socket.onmessage = undefined;
+        socket.onmessage = undefined;
+        out.push(`taken off twice: ${await deliver()}; the handler is ${socket.onmessage}`);
+        const last = handler("fourth handler");
+        socket.onmessage = last;
+        socket.onmessage = last;
+        out.push(`set again, twice: ${await deliver()}`);
+        return out;
+      }),
+  },
+  {
+    name: "a handler set by name may be any object, which has its place and is not called; anything else is none",
+    expect: "same",
+    inNode: {
+      why: "Node's own WebSocket puts a function set in the object's stead after the listeners added since",
+      own: [
+        "an object with handleEvent: listener; the handler is the object true",
+        "a function in its stead: handler, listener",
+        "the object in its stead: listener; the handler is the object true",
+        "a list: kept, a pattern: kept, a date: kept, a class: kept, text: none, a number: none, true: none, a symbol: none, a big number: none, undefined: none, null: none",
+        "after those: listener",
+      ],
+    },
+    run: (env) =>
+      delivering(env, async (socket, deliver, order) => {
+        const out = [];
+        const object = { handleEvent: () => order.push("the object's handleEvent") };
+        socket.onmessage = object;
+        socket.addEventListener("message", () => order.push("listener"));
+        out.push(`an object with handleEvent: ${await deliver()}; the handler is the object ${socket.onmessage === object}`);
+        socket.onmessage = () => order.push("handler");
+        out.push(`a function in its stead: ${await deliver()}`);
+        socket.onmessage = object;
+        out.push(`the object in its stead: ${await deliver()}; the handler is the object ${socket.onmessage === object}`);
+        const kept = [];
+        for (const [name, value] of [["a list", []], ["a pattern", /x/], ["a date", new Date(0)], ["a class", class {}], ["text", "text"], ["a number", 5], ["true", true], ["a symbol", Symbol("handler")], ["a big number", 5n], ["undefined", undefined], ["null", null]]) {
+          socket.onmessage = () => order.push("handler");
+          const did = tried(() => (socket.onmessage = value));
+          kept.push(`${name}: ${did === "ok" ? (socket.onmessage === value ? (value === null ? "none" : "kept") : socket.onmessage === null ? "none" : "something else") : did}`);
+        }
+        out.push(kept.join(", "));
+        out.push(`after those: ${await deliver()}`);
+        return out;
+      }),
+  },
+  {
+    name: "each of the four events has a handler set by name, called with the socket as this and the event, in its place among the listeners",
+    expect: "same",
+    inNode: {
+      why: "Node's own WebSocket moves a handler set in another's stead to the end",
+      own: [
+        "open: listener before",
+        "open: handler with this the socket, 1 argument, an event true named open at the socket",
+        "open: listener after",
+        "open: prevented false",
+        "message: listener before",
+        "message: handler with this the socket, 1 argument, an event true named message at the socket",
+        "message: listener after",
+        "message: prevented false",
+        "close: listener before",
+        "close: handler with this the socket, 1 argument, an event true named close at the socket",
+        "close: listener after",
+        "close: prevented false",
+        "the handlers are the ones set: true true true true",
+        "error: listener before",
+        "error: handler with this the socket, 1 argument, an event true named error at the socket",
+        "error: listener after",
+        "error: prevented false",
+        "close: listener before",
+        "close: handler with this the socket, 1 argument, an event true named close at the socket",
+        "close: listener after",
+        "close: prevented false",
+        "the handlers are the ones set: true true",
+      ],
+    },
+    run: async (env) => {
+      const out = [];
+      const follow = (socket, types) => {
+        const order = [];
+        const handlers = {};
+        for (const type of types) {
+          socket.addEventListener(type, () => order.push(`${type}: listener before`));
+          socket[`on${type}`] = () => order.push(`${type}: first handler`);
+          socket.addEventListener(type, () => order.push(`${type}: listener after`));
+          handlers[type] = function (...given) {
+            const event = given[0];
+            order.push(`${type}: handler with this ${this === socket ? "the socket" : "something else"}, ${given.length} argument, an event ${event instanceof Event} named ${event.type} at ${event.target === socket ? "the socket" : "something else"}`);
+            return false;
+          };
+          socket[`on${type}`] = handlers[type];
+          socket.addEventListener(type, (e) => order.push(`${type}: prevented ${e.defaultPrevented}`));
+        }
+        return { order, same: () => types.map((type) => socket[`on${type}`] === handlers[type]).join(" ") };
+      };
+      const socket = new env.WebSocket(env.at("/echo"));
+      const all = follow(socket, ["open", "message", "error", "close"]);
+      const w = watch(socket);
+      if (await w.opened()) {
+        socket.send("x");
+        await w.messages(1);
+        socket.close(1000);
+      }
+      await w.done();
+      await turn();
+      out.push(...all.order, `the handlers are the ones set: ${all.same()}`);
+      const refused = new env.WebSocket(env.at("/404"));
+      const some = follow(refused, ["error", "close"]);
+      await watch(refused).done();
+      await turn();
+      out.push(...some.order, `the handlers are the ones set: ${some.same()}`);
+      return out;
+    },
+  },
+  // Which listeners an event that is being delivered still reaches is the EventTarget's own affair, and Node's is
+  // not a browser's there (one added meanwhile, before the last was called, is called too). Each WebSocket is held
+  // beside the one that stands on the same EventTarget, so the two agree, in Node and in Chrome.
+  {
+    name: "a handler set, changed or taken off by a listener while the event is delivered",
+    expect: "same",
+    run: (env) =>
+      delivering(env, async (socket, deliver, order) => {
+        const out = [];
+        const handler = (name) => () => order.push(name);
+        let now = null;
+        socket.addEventListener("message", () => {
+          order.push("first listener");
+          now?.();
+          now = null;
+        });
+        socket.addEventListener("message", () => order.push("second listener"));
+        now = () => (socket.onmessage = handler("handler"));
+        out.push(`set for the first time: ${await deliver()}; the next message: ${await deliver()}`);
+        now = () => (socket.onmessage = handler("another handler"));
+        out.push(`another in its stead: ${await deliver()}`);
+        now = () => (socket.onmessage = null);
+        out.push(`taken off: ${await deliver()}; the next message: ${await deliver()}`);
+        socket.onmessage = handler("handler");
+        socket.addEventListener("message", () => order.push("third listener"));
+        now = () => {
+          socket.onmessage = null;
+          socket.onmessage = handler("handler set again");
+        };
+        out.push(`taken off and set again: ${await deliver()}; the next message: ${await deliver()}`);
+        return out;
+      }),
+  },
+  {
+    name: "a handler that sets another, or takes itself off, while it runs",
+    expect: "same",
+    inNode: {
+      why: "Node's own WebSocket adds the handler that the first one sets as a new listener, and calls it for the same message",
+      own: [
+        "the first message: listener before, first handler, listener after",
+        "the second message: listener before, second handler, taken off: null, listener after",
+        "the third message: listener before, listener after",
+        "set again each time it runs: listener before, listener after, last listener, handler; the next message: listener before, listener after, last listener, handler",
+      ],
+    },
+    run: (env) =>
+      delivering(env, async (socket, deliver, order) => {
+        const out = [];
+        socket.addEventListener("message", () => order.push("listener before"));
+        socket.onmessage = () => {
+          order.push("first handler");
+          socket.onmessage = () => {
+            order.push("second handler");
+            socket.onmessage = null;
+            order.push(`taken off: ${socket.onmessage}`);
+          };
+        };
+        socket.addEventListener("message", () => order.push("listener after"));
+        for (const which of ["first", "second", "third"]) out.push(`the ${which} message: ${await deliver()}`);
+        // A handler that takes itself off and sets itself again is still called once, and is then the last.
+        const again = () => {
+          order.push("handler");
+          socket.onmessage = null;
+          socket.onmessage = again;
+        };
+        socket.onmessage = again;
+        socket.addEventListener("message", () => order.push("last listener"));
+        socket.onmessage = null;
+        socket.onmessage = again;
+        socket.onmessage = null;
+        socket.onmessage = again;
+        out.push(`set again each time it runs: ${await deliver()}; the next message: ${await deliver()}`);
+        return out;
+      }),
+  },
+  {
+    name: "a handler set by name beside listeners for the way down, for once, and of the same function",
+    expect: "same",
+    inNode: {
+      why: "Node's own WebSocket adds the handler as a listener, and a listener is added only once",
+      own: [
+        "all: listener, the function (given message), once, on the way down, the function (given message), the function (given message)",
+        "again: listener, the function (given message), on the way down, the function (given message), the function (given message)",
+        "the listener taken off: listener, the function (given message), on the way down, the function (given message); the handler is the function true",
+        "and the one for the way down: listener, the function (given message), on the way down",
+        "a listener for once, then the handler again: listener, on the way down, the function (given message), the function (given message); then: listener, on the way down, the function (given message)",
+      ],
+    },
+    run: (env) =>
+      delivering(env, async (socket, deliver, order) => {
+        const out = [];
+        const both = function (e) {
+          order.push(`the function (given ${e.type})`);
+        };
+        socket.addEventListener("message", () => order.push("listener"));
+        socket.onmessage = both;
+        socket.addEventListener("message", () => order.push("once"), { once: true });
+        socket.addEventListener("message", () => order.push("on the way down"), true);
+        socket.addEventListener("message", both, { capture: true });
+        socket.addEventListener("message", both);
+        socket.addEventListener("message", both);
+        out.push(`all: ${await deliver()}`);
+        out.push(`again: ${await deliver()}`);
+        socket.removeEventListener("message", both);
+        out.push(`the listener taken off: ${await deliver()}; the handler is the function ${socket.onmessage === both}`);
+        socket.removeEventListener("message", both, { capture: true });
+        out.push(`and the one for the way down: ${await deliver()}`);
+        socket.onmessage = null;
+        socket.addEventListener("message", both, { once: true });
+        socket.onmessage = both;
+        out.push(`a listener for once, then the handler again: ${await deliver()}; then: ${await deliver()}`);
+        return out;
+      }),
+  },
+  {
+    name: "a handler that gives false stops what an event of the page's own would do, and nothing of the socket's events",
+    expect: "same",
+    inNode: {
+      why: "Node's own WebSocket does nothing with what a handler gives",
+      own: [
+        "a message of the socket's, after a handler that gave false: cancelable false, prevented false",
+        "a handler of message that gives false: dispatchEvent false, prevented true",
+        "a handler of message that gives true: dispatchEvent true, prevented false",
+        "a handler of message that gives nothing: dispatchEvent true, prevented false",
+        "a handler of message that gives 0: dispatchEvent true, prevented false",
+        "a handler of message that gives null: dispatchEvent true, prevented false",
+        "a handler of message that gives \"\": dispatchEvent true, prevented false",
+        "a handler of message that gives a false of its own class: dispatchEvent true, prevented false",
+        "a handler of error that gives true: dispatchEvent true, prevented false",
+        "a handler of error that gives false: dispatchEvent false, prevented true",
+        "a handler of close that gives false: dispatchEvent false, prevented true",
+        "a handler of open that gives false, of an event that cannot be stopped: dispatchEvent true, prevented false",
+        "an object for a handler: dispatchEvent true, prevented false",
+      ],
+    },
+    run: (env) =>
+      delivering(env, async (socket, deliver, order) => {
+        const out = [];
+        socket.onmessage = () => false;
+        socket.addEventListener("message", (e) => order.push(`cancelable ${e.cancelable}, prevented ${e.defaultPrevented}`));
+        out.push(`a message of the socket's, after a handler that gave false: ${await deliver()}`);
+        const sent = (type, handler, init = { cancelable: true }) => {
+          socket[`on${type}`] = handler;
+          const event = new Event(type, init);
+          const went = socket.dispatchEvent(event);
+          socket[`on${type}`] = null;
+          return `dispatchEvent ${went}, prevented ${event.defaultPrevented}`;
+        };
+        for (const [name, value] of [["false", false], ["true", true], ["nothing", undefined], ["0", 0], ["null", null], ['""', ""], ["a false of its own class", new Boolean(false)]]) out.push(`a handler of message that gives ${name}: ${sent("message", () => value)}`);
+        out.push(`a handler of error that gives true: ${sent("error", () => true)}`);
+        out.push(`a handler of error that gives false: ${sent("error", () => false)}`);
+        out.push(`a handler of close that gives false: ${sent("close", () => false)}`);
+        out.push(`a handler of open that gives false, of an event that cannot be stopped: ${sent("open", () => false, {})}`);
+        out.push(`an object for a handler: ${sent("message", { handleEvent: () => false })}`);
+        return out;
+      }),
+  },
+  {
+    name: "a handler set by name is not added by the page's addEventListener, and a handler of one socket is not another's",
+    expect: "same",
+    inNode: {
+      why: "Node's own WebSocket adds and takes off a handler by the page's addEventListener and removeEventListener",
+      own: [
+        "the page's addEventListener and removeEventListener were called: never",
+        "the handlers: two, of a function and a function; onopen null, null",
+        "the first socket's handler: 4000, this the first true",
+        "the second socket's handler: 4001, this the second true",
+      ],
+    },
+    run: async (env) => {
+      const out = [];
+      const calls = [];
+      const real = { add: EventTarget.prototype.addEventListener, remove: EventTarget.prototype.removeEventListener };
+      const one = new env.WebSocket(env.at("/close?code=4000"));
+      const other = new env.WebSocket(env.at("/close?code=4001"));
+      const ws = [watch(one), watch(other)];
+      const seen = [];
+      EventTarget.prototype.addEventListener = function (...given) {
+        calls.push(`add ${given[0]}`);
+        return real.add.apply(this, given);
+      };
+      EventTarget.prototype.removeEventListener = function (...given) {
+        calls.push(`remove ${given[0]}`);
+        return real.remove.apply(this, given);
+      };
+      try {
+        one.onclose = (e) => seen.push(`the first socket's handler: ${e.code}, this the first ${e.target === one}`);
+        one.onopen = () => {};
+        one.onopen = null;
+        other.onclose = function (e) {
+          seen.push(`the second socket's handler: ${e.code}, this the second ${this === other}`);
+        };
+      } finally {
+        EventTarget.prototype.addEventListener = real.add;
+        EventTarget.prototype.removeEventListener = real.remove;
+      }
+      out.push(`the page's addEventListener and removeEventListener were called: ${calls.join(", ") || "never"}`);
+      out.push(`the handlers: ${one.onclose === other.onclose ? "one" : "two"}, of a ${typeof one.onclose} and a ${typeof other.onclose}; onopen ${one.onopen}, ${other.onopen}`);
+      await Promise.all(ws.map((w) => w.done()));
+      await turn();
+      out.push(...seen.sort());
+      return out;
+    },
   },
   {
     name: "listeners can be taken off, added for once, and the page may send events of its own",

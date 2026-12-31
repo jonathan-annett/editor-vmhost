@@ -23,7 +23,9 @@ address, one with a fragment); what is asked of the editor, and that the editor 
 that extends it, a changed prototype; what `binaryType` takes and what it ignores, in every
 state of the socket, and that bytes come as the kind it names when they are given to the page; every kind of data given to `send()`, and what it
 refuses in every state of the socket (nothing, what cannot be made text, memory that is
-shared or can change its size); `close()` and its arguments; what the script does with
+shared or can change its size); `close()` and its arguments; the handlers set by name
+(`onmessage = f`): their place among the listeners, what is taken for one, what one gives
+back, and that a handler is no listener of the page's; what the script does with
 anything the other end of the port may say, also what the editor never says; a page with
 no service worker; a page that goes away; that no socket is kept once it is closed; and the
 console, as far as it could disturb a page.
@@ -88,7 +90,6 @@ the editor's side (`host.ts`, `websocket.ts`).
 | 5 | A connection that ends with no goodbye after it was open (the server went, or reset it): an `error` event, then close 1006 | close 1006 and no `error` | the script (the editor says only "not clean") | yes |
 | 6 | `close()` with no code: the server is told 1000, and the page's close event says 1000 | a goodbye with no code; the close event says 1005 when the server answers in kind | the script and the wire format | yes |
 | 7 | A frame from the server that breaks the protocol (reserved bits, an unknown kind, a masked frame, text that is not UTF-8, a close code that is never sent): the close event has the code the editor sent the server (1002, 1007) and the editor's own words as the reason | close 1006, no reason | the editor's side | yes |
-| 8 | A handler set by name (`onmessage = f`) that is replaced is called after listeners added since. A function that is both the handler and a listener is called once, and `onmessage = null` takes the listener off too | the handler keeps its place; the function is called twice; the listener stays | the script | yes |
 
 ## Differences that are meant
 
@@ -134,6 +135,13 @@ a page that goes away says goodbye with 1000, where a browser says 1001.
 - A `SharedArrayBuffer` a page made by that name, in a browser: the check's pages are not
   isolated and have none, so the shared memory they give `send()` is a WebAssembly
   module's. Layer 1 holds both kinds.
+- A handler set by name that was taken off and is set again, in any browser but Chrome.
+  Chrome gives it the last place among the listeners, where the standard gives it the place
+  it had before, and the script does as Chrome.
+- Which listeners an event still reaches while it is delivered (one added meanwhile, one
+  taken off), by itself: that is the `EventTarget`'s, which the page's WebSocket is one of.
+  In Chrome the two are the same; Node's own is not a browser's there, so layers 1 and 2
+  hold it only as far as Node's does as a browser's.
 - A page kept for the back and forward buttons and shown again. The script says goodbye for
   its sockets at `pagehide` and does not tell the page: layer 1 holds that as it is.
 - A `WebSocket` made in a worker of the page, or in a frame the page made without an

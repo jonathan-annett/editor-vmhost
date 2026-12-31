@@ -163,9 +163,13 @@ export function installPage(win: PageWindow): void {
 
   const Native = win.WebSocket;
   if (!Native) return;
+  // A handler set by name is put among a socket's listeners as the browser does it: not by the page's own
+  // addEventListener, which a page may have changed.
+  const listen = EventTarget.prototype.addEventListener;
+  const unlisten = EventTarget.prototype.removeEventListener;
   /** The sockets that are not over, each with its goodbye for when the page goes away: a page cannot reach it. */
   const open = new Map<PreviewWebSocket, () => void>();
-  type Handler = ((event: Event) => void) | null;
+  type Handler = ((event: Event) => unknown) | null;
 
   class PreviewWebSocket extends EventTarget {
     static [Symbol.hasInstance](x: unknown): boolean {
@@ -178,6 +182,7 @@ export function installPage(win: PageWindow): void {
     #protocol = "";
     #sends: Promise<unknown> = Promise.resolve();
     #on: Record<string, Handler> = { open: null, message: null, error: null, close: null };
+    #calls: Record<string, (event: Event) => void> = {};
     #binaryType: "blob" | "arraybuffer" = "blob";
 
     constructor(url: string | URL, protocols: string | string[] = []) {
@@ -303,10 +308,30 @@ export function installPage(win: PageWindow): void {
       this.#port?.close();
     }
 
-    #handler(type: string, fn: unknown): void {
-      if (this.#on[type]) this.removeEventListener(type, this.#on[type]);
-      this.#on[type] = typeof fn === "function" ? (fn as Handler) : null;
-      if (this.#on[type]) this.addEventListener(type, this.#on[type]);
+    /**
+     * Sets the handler of an event, as a browser does (the standard's event handler attributes, and Chrome, which
+     * is the measure: npm run check:ws). The handler is no listener of the page's: one listener of the socket's
+     * own stands for it among the page's, and calls whatever the handler is by then. That listener is added when a
+     * handler is set where there was none, which is the handler's place among the listeners; another handler set
+     * in its stead has the same place; and it is taken off when the handler is set to none (a handler set after
+     * that is the last, as in Chrome: the standard would give it its old place). Any object is kept as the
+     * handler and holds its place, and only a function is ever called; anything else is none.
+     */
+    #handler(type: string, value: unknown): void {
+      const was = this.#on[type]!;
+      const now = Object(value) === value ? (value as Handler) : null;
+      this.#on[type] = now;
+      if (was === null && now !== null) {
+        listen.call(
+          this,
+          type,
+          (this.#calls[type] ??= (event) => {
+            const fn = this.#on[type];
+            // What the handler throws is let through: it is told like what any listener throws.
+            if (typeof fn === "function" && Reflect.apply(fn, this, [event]) === false) event.preventDefault();
+          }),
+        );
+      } else if (was !== null && now === null) unlisten.call(this, type, this.#calls[type]!);
     }
     get onopen(): Handler {
       return this.#on.open!;

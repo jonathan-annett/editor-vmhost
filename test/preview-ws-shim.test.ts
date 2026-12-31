@@ -818,7 +818,7 @@ describe.each(PAGE_FORMS)("the page's WebSocket (%s)", (_form, form) => {
   });
 
   describe("handlers set by name", () => {
-    it("keeps one of each, gives back what was set, and takes only a function", async () => {
+    it("keeps one of each, gives back what was set, and takes nothing that is no object", async () => {
       const p = pageAt();
       const { socket, port } = socketOf(p);
       const seen: string[] = [];
@@ -831,7 +831,7 @@ describe.each(PAGE_FORMS)("the page's WebSocket (%s)", (_form, form) => {
       expect(socket.onopen).toBe(first);
       socket.onopen = second;
       expect(socket.onopen).toBe(second);
-      for (const no of ["text", 5, {}, undefined, null]) {
+      for (const no of ["text", 5, true, 5n, Symbol("handler"), undefined, null]) {
         socket.onmessage = () => seen.push("message");
         socket.onmessage = no as never;
         expect(socket.onmessage, String(no)).toBeNull();
@@ -855,11 +855,9 @@ describe.each(PAGE_FORMS)("the page's WebSocket (%s)", (_form, form) => {
       await once(socket, "open");
       expect(seen).toEqual(["listener before", "handler", "listener after"]);
     });
-    // Replacing a handler (socket.onmessage = other) takes the old one off and adds the new one at the end, so it is
-    // called after listeners that were added after the first. In a browser a handler keeps the place it had when it
-    // was first set. It matters to a page that sets onmessage again at each reconnect or state and counts on it
-    // running before its listeners. Seen in Chrome too (npm run check:ws).
-    fault("keeps a handler's place among the listeners when it is replaced", async () => {
+    // A handler keeps the place it had when it was set where there was none. It matters to a page that sets
+    // onmessage again at each reconnect or state and counts on it running before its listeners.
+    it("keeps a handler's place among the listeners when it is replaced", async () => {
       const p = pageAt();
       const { socket, port } = socketOf(p);
       const seen: string[] = [];
@@ -870,21 +868,242 @@ describe.each(PAGE_FORMS)("the page's WebSocket (%s)", (_form, form) => {
       await once(socket, "open");
       expect(seen).toEqual(["second handler", "listener"]);
     });
-    // The handler is added as a listener of its own, and a listener is added only once. A function that is both a
-    // listener and the handler is called once where a browser calls it twice; and taking the handler off
-    // (socket.onmessage = null) takes the listener off with it, where a browser leaves the listener. The second half
-    // is the one that hurts: a page that clears onmessage loses a listener it never removed.
-    fault("keeps a listener when the same function was also the handler and the handler is taken off", async () => {
+    // The handler is no listener of the page's. A function that is both is called as each, and a page that clears
+    // onmessage keeps a listener it never removed.
+    it("keeps a listener when the same function was also the handler and the handler is taken off", async () => {
       const p = pageAt();
       const { socket, port } = await openOf(p);
       let calls = 0;
       const both = () => void calls++;
       socket.addEventListener("message", both);
       socket.onmessage = both;
+      port.postMessage({ type: "message", data: "x" });
+      await once(socket, "message");
+      expect(calls).toBe(2);
+      calls = 0;
       socket.onmessage = null;
       port.postMessage({ type: "message", data: "x" });
       await once(socket, "message");
       expect(calls).toBe(1);
+      // And the other way round: the listener taken off, the handler stays.
+      calls = 0;
+      socket.onmessage = both;
+      socket.removeEventListener("message", both);
+      expect(socket.onmessage).toBe(both);
+      port.postMessage({ type: "message", data: "x" });
+      await once(socket, "message");
+      expect(calls).toBe(1);
+    });
+    /** Who is called for a message, in order, after each of the steps. */
+    async function orders(steps: ((socket: WebSocket, seen: string[]) => void)[]) {
+      const p = pageAt();
+      const { socket, port } = await openOf(p);
+      const seen: string[] = [];
+      const out: string[] = [];
+      for (const step of steps) {
+        step(socket, seen);
+        seen.length = 0;
+        port.postMessage({ type: "message", data: "x" });
+        await once(socket, "message");
+        out.push(seen.join(", "));
+      }
+      return out;
+    }
+    const handler = (seen: string[], name: string) => () => void seen.push(name);
+    // Chrome is the measure (npm run check:ws). The standard would give a handler that is set again its old place.
+    it("gives a handler that was taken off and is set again the last place, in every order of set, replace and clear", async () => {
+      expect(
+        await orders([
+          (socket, seen) => {
+            socket.onmessage = handler(seen, "h1");
+            socket.addEventListener("message", handler(seen, "a"));
+          },
+          (socket) => (socket.onmessage = null),
+          (socket, seen) => (socket.onmessage = handler(seen, "h2")),
+          (socket, seen) => (socket.onmessage = handler(seen, "h3")),
+          (socket, seen) => socket.addEventListener("message", handler(seen, "b")),
+          (socket) => {
+            socket.onmessage = null;
+            socket.onmessage = undefined as never;
+          },
+          (socket, seen) => {
+            const h4 = handler(seen, "h4");
+            socket.onmessage = h4;
+            socket.onmessage = h4;
+          },
+          (socket, seen) => {
+            socket.onmessage = "none" as never;
+            socket.onmessage = handler(seen, "h5");
+            socket.onmessage = handler(seen, "h6");
+          },
+        ]),
+      ).toEqual(["h1, a", "a", "a, h2", "a, h3", "a, h3, b", "a, b", "a, b, h4", "a, b, h6"]);
+    });
+    it("keeps any object as the handler, in the handler's place, and calls only a function", async () => {
+      const calls: string[] = [];
+      const object = { handleEvent: () => void calls.push("handleEvent") };
+      let got: unknown[] = [];
+      expect(
+        await orders([
+          (socket, seen) => {
+            socket.onmessage = object as never;
+            got = [socket.onmessage];
+            socket.addEventListener("message", handler(seen, "a"));
+          },
+          (socket, seen) => (socket.onmessage = handler(seen, "h")),
+          (socket) => {
+            for (const kept of [[], /x/, new Date(0), object]) {
+              socket.onmessage = kept as never;
+              got.push(socket.onmessage === kept);
+            }
+          },
+          (socket) => (socket.onmessage = null),
+          (socket, seen) => (socket.onmessage = handler(seen, "h")),
+        ]),
+      ).toEqual(["a", "h, a", "a", "a", "a, h"]);
+      expect(got).toEqual([object, true, true, true, true]);
+      expect(calls).toEqual([]);
+    });
+    it("has a handler for each of the four events, which is called for that event only and for that socket only", async () => {
+      const p = pageAt();
+      const seen: string[] = [];
+      const sockets = [socketOf(p), socketOf(p)];
+      for (const [i, { socket }] of sockets.entries()) {
+        for (const type of ["open", "message", "error", "close"] as const) {
+          socket.addEventListener(type, () => seen.push(`${i} ${type}: before`));
+          socket[`on${type}`] = () => seen.push("replaced");
+          socket.addEventListener(type, () => seen.push(`${i} ${type}: after`));
+          socket[`on${type}`] = function (this: unknown, ...given: unknown[]) {
+            seen.push(`${i} ${type}: handler, this the socket ${this === socket}, given ${given.length}, a ${(given[0] as Event).constructor.name} named ${(given[0] as Event).type}`);
+          };
+        }
+      }
+      sockets[1]!.socket.onmessage = null;
+      for (const { socket, port } of sockets) {
+        port.postMessage({ type: "open", protocol: "" });
+        port.postMessage({ type: "message", data: "x" });
+        port.postMessage({ type: "close", code: 1006, reason: "", clean: false });
+        await once(socket, "close");
+      }
+      const one = (i: number, type: string, kind: string, handled = true) => [`${i} ${type}: before`, ...(handled ? [`${i} ${type}: handler, this the socket true, given 1, a ${kind} named ${type}`] : []), `${i} ${type}: after`];
+      expect(seen).toEqual([
+        ...one(0, "open", "Event"),
+        ...one(0, "message", "MessageEvent"),
+        ...one(0, "error", "Event"),
+        ...one(0, "close", "CloseEvent"),
+        ...one(1, "open", "Event"),
+        ...one(1, "message", "MessageEvent", false),
+        ...one(1, "error", "Event"),
+        ...one(1, "close", "CloseEvent"),
+      ]);
+    });
+    it("calls the handler as it is when its turn comes: one set in another's stead or taken off by an earlier listener, or by the handler itself", async () => {
+      const p = pageAt();
+      const { socket, port } = await openOf(p);
+      const seen: string[] = [];
+      let now: (() => void) | null = null;
+      const message = async () => {
+        seen.length = 0;
+        port.postMessage({ type: "message", data: "x" });
+        await once(socket, "message");
+        return seen.join(", ");
+      };
+      socket.addEventListener("message", () => {
+        seen.push("a");
+        now?.();
+        now = null;
+      });
+      socket.onmessage = handler(seen, "h1");
+      socket.addEventListener("message", handler(seen, "b"));
+      now = () => (socket.onmessage = handler(seen, "h2"));
+      expect(await message()).toBe("a, h2, b");
+      now = () => (socket.onmessage = null);
+      expect(await message()).toBe("a, b");
+      // A handler set where there was none while the event is delivered is a listener added meanwhile. Whether such
+      // a one is still called for that event is the EventTarget's own affair, and Node's is not a browser's there:
+      // the scenarios hold it against Chrome (npm run check:ws).
+      // A handler that sets another while it runs, which takes itself off while it runs.
+      socket.onmessage = () => {
+        seen.push("h5");
+        socket.onmessage = () => {
+          seen.push("h6");
+          socket.onmessage = null;
+        };
+      };
+      expect([await message(), await message(), await message()]).toEqual(["a, b, h5", "a, b, h6", "a, b"]);
+      expect(socket.onmessage).toBeNull();
+    });
+    it("stands beside listeners for the way down and for once, each called as it was added", async () => {
+      const both = function (this: unknown) {
+        seen.push("f");
+      };
+      let seen: string[] = [];
+      expect(
+        await orders([
+          (socket, list) => {
+            seen = list;
+            socket.addEventListener("message", handler(seen, "a"));
+            socket.onmessage = both;
+            socket.addEventListener("message", handler(seen, "once"), { once: true });
+            socket.addEventListener("message", both, { capture: true });
+            socket.addEventListener("message", both);
+          },
+          () => {},
+          (socket) => socket.removeEventListener("message", both, { capture: true }),
+          (socket) => socket.removeEventListener("message", both),
+          (socket) => (socket.onmessage = null),
+        ]),
+      ).toEqual(["a, f, once, f, f", "a, f, f, f", "a, f, f", "a, f", "a"]);
+    });
+    it("stops what an event of the page's own would do when the handler gives false, and for nothing else it gives", async () => {
+      const p = pageAt();
+      const { socket } = socketOf(p);
+      const sent = (type: "open" | "message" | "error" | "close", gives: unknown, init: EventInit = { cancelable: true }) => {
+        socket[`on${type}`] = () => gives;
+        const event = new Event(type, init);
+        const went = socket.dispatchEvent(event);
+        socket[`on${type}`] = null;
+        return [went, event.defaultPrevented];
+      };
+      for (const type of ["open", "message", "error", "close"] as const) expect(sent(type, false), type).toEqual([false, true]);
+      for (const gives of [true, undefined, 0, null, "", new Boolean(false)]) expect(sent("message", gives), String(gives)).toEqual([true, false]);
+      expect(sent("error", true)).toEqual([true, false]);
+      expect(sent("message", false, {})).toEqual([true, false]);
+    });
+    it("is not added or taken off by the page's addEventListener and removeEventListener, which a page may have changed", async () => {
+      const p = pageAt();
+      const { socket, port } = socketOf(p);
+      const calls: string[] = [];
+      const proto = p.WebSocket.prototype as unknown as Record<string, unknown>;
+      const real = { add: EventTarget.prototype.addEventListener, remove: EventTarget.prototype.removeEventListener };
+      try {
+        for (const where of [EventTarget.prototype as unknown as Record<string, unknown>, proto, socket as unknown as Record<string, unknown>]) {
+          where.addEventListener = () => void calls.push("add");
+          where.removeEventListener = () => void calls.push("remove");
+        }
+        socket.onopen = () => calls.push("first handler");
+        socket.onopen = null;
+        socket.onopen = () => calls.push("handler");
+      } finally {
+        EventTarget.prototype.addEventListener = real.add;
+        EventTarget.prototype.removeEventListener = real.remove;
+        delete proto.addEventListener;
+        delete proto.removeEventListener;
+      }
+      port.postMessage({ type: "open", protocol: "" });
+      await new Promise((resolve) => real.add.call(socket, "open", resolve));
+      expect(calls).toEqual(["handler"]);
+    });
+    it("throws for something that is no socket, asked for a handler or given one", () => {
+      const p = pageAt();
+      for (const name of ["onopen", "onmessage", "onerror", "onclose"]) {
+        const { get, set } = Object.getOwnPropertyDescriptor(p.WebSocket.prototype, name)!;
+        for (const no of [{}, new EventTarget(), p.WebSocket.prototype]) {
+          expect(thrown(() => get!.call(no)), name).toBeInstanceOf(TypeError);
+          expect(thrown(() => set!.call(no, () => {})), name).toBeInstanceOf(TypeError);
+          expect(thrown(() => set!.call(no, null)), name).toBeInstanceOf(TypeError);
+        }
+      }
     });
   });
 

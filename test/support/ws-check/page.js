@@ -3,7 +3,7 @@
 // where WebSocket is the browser's own, and in the preview, where the
 // preview's service worker has put its script into it. The check asks both
 // the same things and compares.
-import { scenarios, session, tried, watch } from "./ws-scenarios.mjs";
+import { delivering, scenarios, session, tried, watch } from "./ws-scenarios.mjs";
 
 /** What only a browser can show: asked like the scenarios of ws-scenarios.mjs. `env.elsewhere` is an address that is not the box's. */
 const browserScenarios = [
@@ -51,6 +51,54 @@ const browserScenarios = [
       await new Promise((r) => setTimeout(r, 0));
       window.removeEventListener("error", onError);
       return [...trace, ...errors];
+    },
+  },
+  {
+    name: "what a handler set by name throws is told to the page as it is, the listeners after it are called, and a handler set in its stead is called in its place",
+    expect: "same",
+    run: async (env) => {
+      const errors = [];
+      const thrown = new Error("thrown by the handler");
+      const onError = (e) => {
+        errors.push(`${e.message} (${e.error === thrown ? "the error itself" : e.error instanceof Error ? e.error.constructor.name : typeof e.error})`);
+        e.preventDefault();
+      };
+      const told = () => errors.splice(0).join(", ") || "nothing";
+      window.addEventListener("error", onError);
+      try {
+        const out = await delivering(env, async (socket, deliver, order) => {
+          const out = [];
+          socket.addEventListener("message", () => order.push("listener before"));
+          socket.onmessage = () => {
+            order.push("handler");
+            throw thrown;
+          };
+          socket.addEventListener("message", () => order.push("listener after"));
+          out.push(`an error: ${await deliver()}; the page is told: ${told()}; the handler is still set: ${typeof socket.onmessage}`);
+          socket.onmessage = () => {
+            throw "text";
+          };
+          out.push(`text: ${await deliver()}; the page is told: ${told()}`);
+          socket.onmessage = class Handler {};
+          out.push(`a class, which cannot be called: ${await deliver()}; the page is told: ${told()}`);
+          socket.onmessage = () => order.push("a handler that throws nothing");
+          out.push(`then: ${await deliver()}; the page is told: ${told()}`);
+          return out;
+        });
+        const refused = new env.WebSocket(env.at("/404"));
+        const w = watch(refused);
+        refused.onerror = () => {
+          throw thrown;
+        };
+        refused.onclose = () => {
+          throw thrown;
+        };
+        const trace = await w.done();
+        await new Promise((r) => setTimeout(r, 0));
+        return [...out, ...trace, `a socket that fails, whose handlers of error and close throw: the page is told: ${told()}`];
+      } finally {
+        window.removeEventListener("error", onError);
+      }
     },
   },
   {
