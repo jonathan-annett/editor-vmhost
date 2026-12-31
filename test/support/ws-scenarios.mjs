@@ -134,6 +134,9 @@ const failed = { event: "error", class: "Event", state: 3, on: "the socket" };
 const closed = (code, reason, wasClean) => ({ event: "close", class: "CloseEvent", state: 3, on: "the socket", code, reason, wasClean });
 const message = (data) => ({ event: "message", class: "MessageEvent", state: 1, on: "the socket", origin: "ws://localhost:PORT", data });
 
+/** The events of a trace in a line: what was told, and of a close its code, reason and whether it was clean. */
+const outline = (trace) => trace.filter((t) => t.event).map((t) => (t.event === "close" ? `close ${t.code} "${t.reason}" ${t.wasClean}` : t.event === "message" ? `message ${t.data}` : t.event)).join(", ");
+
 /**
  * The scenarios. `run(env)` gives a trace; `env` is { WebSocket, at(path),
  * nowhere } where `at` makes an address of the server and `nowhere` is an
@@ -354,14 +357,24 @@ export const scenarios = [
   },
   {
     name: "a goodbye from the server with a code that is never sent is told as an error and 1006",
-    expect: "fault",
-    why: "as a frame that breaks the protocol: the editor tells 1002 and its own words",
+    expect: "same",
     run: async (env) => {
       const out = [];
-      for (const code of [999, 1004, 1005, 1006, 1015, 1016, 2000, 2999, 5000]) {
-        const trace = await session(env, `/close?code=${code}`);
-        out.push(`${code}: ` + trace.filter((t) => t.event).map((t) => (t.event === "close" ? `close ${t.code} "${t.reason}" ${t.wasClean}` : t.event)).join(", "));
-      }
+      for (const code of [1005, 1006, 1015]) out.push(`${code}: ${outline(await session(env, `/close?code=${code}`))}`);
+      return out;
+    },
+  },
+  {
+    name: "a goodbye from the server with a code that no server should send is told with that code",
+    expect: "fault",
+    why: "the editor's WebSocket client takes only the codes RFC 6455 lets a server send, and fails the connection at any other: the page is told an error and 1006; Chrome takes every code but 1005, 1006 and 1015, and tells it as a clean close",
+    inNode: {
+      why: "Node's own WebSocket fails the connection at these too",
+      own: [0, 999, 1004, 1016, 2000, 2999, 5000, 65535].map((code) => `${code}: open, close ${code} "" true`),
+    },
+    run: async (env) => {
+      const out = [];
+      for (const code of [0, 999, 1004, 1016, 2000, 2999, 5000, 65535]) out.push(`${code}: ${outline(await session(env, `/close?code=${code}`))}`);
       return out;
     },
   },
@@ -706,27 +719,73 @@ export const scenarios = [
   },
   {
     name: "a frame from the server that breaks the protocol is told as an error and 1006",
-    expect: "fault",
-    why: 'the editor tells the page the code it sent the server (1002) and its own words for the fault ("reserved bits set") as the reason; a browser tells 1006 and no reason',
+    expect: "same",
     run: (env) => session(env, "/bad?frame=reserved"),
   },
   {
     name: "a frame of an unknown kind from the server is told as an error and 1006",
-    expect: "fault",
-    why: "as a frame that breaks the protocol: 1002 and the editor's words",
+    expect: "same",
     run: (env) => session(env, "/bad?frame=opcode"),
   },
   {
     name: "a masked frame from the server is told as an error and 1006",
-    expect: "fault",
-    why: "as a frame that breaks the protocol: 1002 and the editor's words",
+    expect: "same",
     run: (env) => session(env, "/bad?frame=masked"),
   },
   {
     name: "text from the server that is not UTF-8 is told as an error and 1006",
-    expect: "fault",
-    why: 'as a frame that breaks the protocol: 1007 and the editor\'s words ("text message is not UTF-8")',
+    expect: "same",
     run: (env) => session(env, "/bad?frame=utf8"),
+  },
+  {
+    name: "a message in pieces that is broken in the middle, or a control frame that is, is told as an error and 1006",
+    expect: "same",
+    run: async (env) => {
+      const out = [];
+      for (const frame of ["continuation", "interleaved", "utf8-pieces", "ping-pieces", "ping-long"]) out.push(`${frame}: ${outline(await session(env, `/bad?frame=${frame}`))}`);
+      return out;
+    },
+  },
+  {
+    name: "a goodbye from the server with half a code, or with a reason that is not UTF-8, is told as an error and 1006",
+    expect: "same",
+    run: async (env) => {
+      const out = [];
+      for (const frame of ["close-short", "close-utf8"]) out.push(`${frame}: ${outline(await session(env, `/bad?frame=${frame}`))}`);
+      return out;
+    },
+  },
+  {
+    name: "a frame that breaks the protocol in answer to a message of the page's is told as an error and 1006",
+    expect: "same",
+    run: async (env) => {
+      const out = [];
+      for (const frame of ["reserved", "opcode", "masked", "utf8", "continuation", "close-short"]) {
+        const trace = await session(env, `/bad?frame=${frame}&when=message`, (socket) => socket.send("now"));
+        out.push(`${frame}: ${outline(trace)}`);
+      }
+      return out;
+    },
+  },
+  {
+    name: "after the page's close() a frame that is wrong in itself is told as an error and 1006, and a message that is wrong is not looked at",
+    expect: "same",
+    inNode: {
+      why: "Node's own WebSocket still looks at the order of a message's pieces",
+      own: [
+        ...["reserved", "opcode", "masked"].map((frame) => `${frame}: open, error, close 1006 "" false`),
+        ...["utf8", "continuation", "interleaved", "utf8-pieces"].map((frame) => `${frame}: open, close 1000 "" true`),
+        ...["ping-pieces", "ping-long", "close-short", "close-utf8"].map((frame) => `${frame}: open, error, close 1006 "" false`),
+      ],
+    },
+    run: async (env) => {
+      const out = [];
+      for (const frame of ["reserved", "opcode", "masked", "utf8", "continuation", "interleaved", "utf8-pieces", "ping-pieces", "ping-long", "close-short", "close-utf8"]) {
+        const trace = await session(env, `/bad?frame=${frame}&when=close`, (socket) => socket.close(1000));
+        out.push(`${frame}: ${outline(trace)}`);
+      }
+      return out;
+    },
   },
   {
     name: "a message from the server of more than 16 MiB arrives",

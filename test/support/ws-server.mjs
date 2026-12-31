@@ -242,13 +242,29 @@ export const behaviours = {
     conn.binary(pattern(Number(query.get("bytes"))));
     return echo(conn);
   },
-  // A frame no server may send.
+  // A frame no server may send: at once, or at the first message, or at the client's goodbye (which is then answered as well).
   "/bad": (conn, query) => {
-    const kind = query.get("frame");
-    if (kind === "reserved") conn.raw(serverFrame(0xc1, "x"));
-    else if (kind === "utf8") conn.raw(serverFrame(0x81, Buffer.from([0xff, 0xfe])));
-    else if (kind === "masked") conn.raw(Buffer.from([0x81, 0x81, 0, 0, 0, 0, 65]));
-    else if (kind === "opcode") conn.raw(serverFrame(0x83, "x"));
+    const frame = {
+      reserved: serverFrame(0xc1, "x"),
+      utf8: serverFrame(0x81, Buffer.from([0xff, 0xfe])),
+      masked: Buffer.from([0x81, 0x81, 0, 0, 0, 0, 65]),
+      opcode: serverFrame(0x83, "x"),
+      // A continuation with nothing to continue, and a new message begun before the last ended.
+      continuation: serverFrame(0x80, "x"),
+      interleaved: Buffer.concat([serverFrame(0x01, "a"), serverFrame(0x81, "b")]),
+      // A message in pieces whose whole is not UTF-8, though its first piece is.
+      "utf8-pieces": Buffer.concat([serverFrame(0x01, "a"), serverFrame(0x80, Buffer.from([0xff]))]),
+      // A ping in pieces, and one longer than a control frame may be.
+      "ping-pieces": serverFrame(0x09, "x"),
+      "ping-long": serverFrame(0x89, "x".repeat(126)),
+      // A goodbye with half a code, and one whose reason is not UTF-8.
+      "close-short": serverFrame(0x88, Buffer.from([3])),
+      "close-utf8": serverFrame(0x88, Buffer.from([0x03, 0xe8, 0xff, 0xfe])),
+    }[query.get("frame")];
+    const bad = () => frame && conn.raw(frame);
+    if (query.get("when") === "message") return { message: bad };
+    if (query.get("when") === "close") return { close: (code, reason) => (bad(), conn.close(code, reason)) };
+    bad();
     return {};
   },
 };

@@ -33,7 +33,10 @@ export interface SocketEvents {
   /** The handshake is done. `protocol` is the subprotocol the server chose, or "". */
   onOpen(protocol: string): void;
   onMessage(data: string | ArrayBuffer): void;
-  /** Always the last call, and called once. `clean` if both sides said goodbye. */
+  /**
+   * Always the last call, and called once. `clean` if both sides said goodbye. Not clean, with a code other
+   * than 1006: the server broke the protocol or sent too much, and this is the code it was told and why.
+   */
   onClose(code: number, reason: string, clean: boolean): void;
 }
 
@@ -276,6 +279,14 @@ export function runWebSocket(stream: ByteDuplex, request: SocketRequest, events:
         sendClose(code === 1005 ? 1000 : code, "");
         return finish(code, reason, true);
       } else if (opcode === OP.TEXT || opcode === OP.BINARY || opcode === OP.CONT) {
+        // After our own goodbye, what still arrives of messages is dropped unread, as by a browser, also if it is
+        // out of order or not text: only the server's goodbye is waited for.
+        if (state !== "open") {
+          parts = [];
+          total = 0;
+          kind = null;
+          continue;
+        }
         if (opcode === OP.CONT ? kind === null : kind !== null) throw new ProtocolError(1002, "frames out of order");
         if (opcode !== OP.CONT) kind = opcode;
         parts.push(payload);
@@ -291,8 +302,6 @@ export function runWebSocket(stream: ByteDuplex, request: SocketRequest, events:
         parts = [];
         total = 0;
         kind = null;
-        // After our own goodbye, what still arrives is dropped: only the server's goodbye is waited for.
-        if (state !== "open") continue;
         if (text) {
           let s: string;
           try {

@@ -99,7 +99,10 @@ export function serveSocket(request: unknown, connect: BoxConnect | null, down: 
               if (waiting) socket?.close(waiting.code, waiting.reason);
             },
             onMessage: (data) => (typeof data === "string" ? down({ type: "message", data }) : down({ type: "message", data }, [data])),
-            onClose: end,
+            // The client says why it failed a server that broke the protocol, and with which code it told the
+            // server so. A page is told of a failed connection only that it failed, as by a browser: 1006 and
+            // no reason. A message over the bound is the editor's own refusal, and the page is told that.
+            onClose: (code, reason, clean) => (clean || code === 1009 ? end(code, reason, clean) : end(1006, "", false)),
           },
         );
       },

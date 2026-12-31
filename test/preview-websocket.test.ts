@@ -398,6 +398,91 @@ describe("serving a page's socket", () => {
     expect(server.stream.closed || (await server.frame()) === null).toBe(true);
   });
 
+  it("tells a page only 1006 when the server broke the protocol, and the server why", async () => {
+    const cases: [Uint8Array, number][] = [
+      [new Uint8Array([0x81, 0x80 | 1, 0, 0, 0, 0, 65]), 1002], // masked
+      [serverFrame(0xc1, "x"), 1002], // a reserved bit
+      [serverFrame(0x80, "x"), 1002], // a continuation of nothing
+      [new Uint8Array([...serverFrame(0x01, "a"), ...serverFrame(0x81, "b")]), 1002], // a new message inside one
+      [serverFrame(0x83, "x"), 1002], // unknown type
+      [serverFrame(0x09, "x"), 1002], // a ping in pieces
+      [serverFrame(0x89, "x".repeat(126)), 1002], // a ping too long
+      [serverFrame(0x88, new Uint8Array([3])), 1002], // half a close code
+      [closeFrame(1006), 1002], // a code that is never sent
+      [serverFrame(0x88, new Uint8Array([0x03, 0xe8, 0xff, 0xfe])), 1007], // a goodbye whose reason is not UTF-8
+      [serverFrame(0x81, new Uint8Array([0xff, 0xfe])), 1007], // not UTF-8
+    ];
+    for (const [bytes, code] of cases) {
+      const server = fakeServer();
+      const out = collect();
+      let done = 0;
+      serveSocket({ port: 3000, path: "/", protocols: [] }, async () => server.stream, out.push, () => done++);
+      await server.handshake();
+      await out.until(1);
+      server.send(bytes);
+      expect((await out.until(2))[1], String(bytes.slice(0, 4))).toEqual({ type: "close", code: 1006, reason: "", clean: false });
+      expect(done).toBe(1);
+      const bye = (await server.frame())!;
+      expect([bye.opcode, (bye.payload[0] << 8) | bye.payload[1]]).toEqual([8, code]);
+      expect(dec.decode(bye.payload.subarray(2))).not.toBe("");
+      expect(await server.frame()).toBeNull();
+    }
+  });
+
+  it("tells a page of a message over the bound as it is: 1009 and why", async () => {
+    const server = fakeServer();
+    const out = collect();
+    serveSocket({ port: 3000, path: "/", protocols: [] }, async () => server.stream, out.push, () => {});
+    await server.handshake();
+    await out.until(1);
+    server.send(new Uint8Array([0x82, 127, 0, 0, 0, 1, 0, 0, 0, 0])); // 4 GB announced
+    expect((await out.until(2))[1]).toEqual({ type: "close", code: 1009, reason: "message too big", clean: false });
+  });
+
+  it("tells a page that the socket opened, and then 1006, when a broken frame comes with the handshake's answer", async () => {
+    const answer = async (head: string) => {
+      const ok = enc.encode(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${await acceptFor(/^Sec-WebSocket-Key: (.+)$/m.exec(head)![1])}\r\n\r\n`);
+      return new Uint8Array([...ok, ...serverFrame(0xc1, "x")]);
+    };
+    const server = fakeServer({ answer });
+    const out = collect();
+    serveSocket({ port: 3000, path: "/", protocols: [] }, async () => server.stream, out.push, () => {});
+    await server.handshake();
+    expect(await out.until(2)).toEqual([
+      { type: "open", protocol: "" },
+      { type: "close", code: 1006, reason: "", clean: false },
+    ]);
+  });
+
+  it("tells a page that said goodbye 1006 for a broken frame, and drops a broken message unread", async () => {
+    // Frames that are wrong in themselves fail the connection, also while it is closing.
+    for (const bytes of [serverFrame(0xc1, "x"), serverFrame(0x83, "x"), serverFrame(0x09, "x"), serverFrame(0x88, new Uint8Array([3])), closeFrame(1015)]) {
+      const server = fakeServer();
+      const out = collect();
+      const served = serveSocket({ port: 3000, path: "/", protocols: [] }, async () => server.stream, out.push, () => {});
+      await server.handshake();
+      await out.until(1);
+      served.up({ type: "close", code: 1000, reason: "" });
+      expect((await server.frame())!.opcode).toBe(8);
+      server.send(bytes);
+      expect((await out.until(2))[1], String(bytes.slice(0, 4))).toEqual({ type: "close", code: 1006, reason: "", clean: false });
+      expect(await server.frame()).toBeNull(); // one goodbye, and no second
+    }
+    // What is wrong only as a message is not read any more: a browser does not look at it either.
+    for (const bytes of [serverFrame(0x80, "x"), new Uint8Array([...serverFrame(0x01, "a"), ...serverFrame(0x81, "b")]), serverFrame(0x81, new Uint8Array([0xff, 0xfe]))]) {
+      const server = fakeServer();
+      const out = collect();
+      const served = serveSocket({ port: 3000, path: "/", protocols: [] }, async () => server.stream, out.push, () => {});
+      await server.handshake();
+      await out.until(1);
+      served.up({ type: "close", code: 1000, reason: "" });
+      expect((await server.frame())!.opcode).toBe(8);
+      server.send(bytes);
+      server.send(closeFrame(1000));
+      expect((await out.until(2))[1], String(bytes.slice(0, 4))).toEqual({ type: "close", code: 1000, reason: "", clean: true });
+    }
+  });
+
   it("a page that left while connecting leaves no connection behind", async () => {
     const server = fakeServer();
     const out = collect();

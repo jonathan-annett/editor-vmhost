@@ -89,7 +89,7 @@ the editor's side (`host.ts`, `websocket.ts`).
 | 4 | A server that chooses none of the subprotocols the page offered: the socket opens, with `protocol` `""` | the connection fails (error, close 1006) | the editor's side | yes |
 | 5 | A connection that ends with no goodbye after it was open (the server went, or reset it): an `error` event, then close 1006 | close 1006 and no `error` | the script (the editor says only "not clean") | yes |
 | 6 | `close()` with no code: the server is told 1000, and the page's close event says 1000 | a goodbye with no code; the close event says 1005 when the server answers in kind | the script and the wire format | yes |
-| 7 | A frame from the server that breaks the protocol (reserved bits, an unknown kind, a masked frame, text that is not UTF-8, a close code that is never sent): the close event has the code the editor sent the server (1002, 1007) and the editor's own words as the reason | close 1006, no reason | the editor's side | yes |
+| 7 | A goodbye from the server with a code that RFC 6455 lets no server send, other than 1005, 1006 and 1015 (below 1000, 1004, 1016 to 2999, 5000 and above): error, then close 1006 | Chrome takes any code but 1005, 1006 and 1015, and tells a clean close with it | the editor's side (`validWireCode`) | yes |
 
 ## Differences that are meant
 
@@ -110,7 +110,10 @@ Held as they are, by ordinary tests.
 
 What only the server can see, and no page: the `Origin` it is told is the box's own
 (`http://localhost:<port>`), not the preview's; no cookies and no compression are offered;
-a page that goes away says goodbye with 1000, where a browser says 1001.
+a page that goes away says goodbye with 1000, where a browser says 1001; a server that
+breaks the protocol is told so in the editor's goodbye (1002 or 1007, and the editor's
+words for what was wrong), where the page is told only an error and close 1006, as by a
+browser.
 
 ## What cannot be matched
 
