@@ -22,15 +22,17 @@ It is not part of the package an editor installs, and not part of its surface.
   binary frame, and after 90 seconds of silence (it pings every 30).
 
 The two lists are what keeps it from being an open proxy. **They are the
-operator's and are never committed here**: `.gitignore` leaves them out, and
-the examples name only `.example` hosts.
+operator's and are never committed here**: `.gitignore` leaves them out. The
+example of the pages' list names only a made-up site; the example of the hosts'
+list is a starting point of public services (npm, Node, Python, GitHub, Claude
+Code) for an operator to cut down or add to.
 
 ## Build and run
 
     cd relay
     go build -o vmhost-relay .
     cp allowed-origins.example.txt allowed-origins.txt    # then put your editor's origin in it
-    cp allowed-hosts.example.txt allowed-hosts.txt        # then list the hosts Linux may reach
+    cp allowed-hosts.example.txt allowed-hosts.txt        # then take out or add hosts Linux may reach
     ./vmhost-relay
 
 `-dir` names the folder with the two lists (the current one if left out) and

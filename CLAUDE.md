@@ -116,8 +116,11 @@ it is not in the surface.
   private network; and a name that is not listed is never looked up. A change that widens
   any of these takes the owner's word, like a change to what the proxy fetches.
 - **Its two lists are the operator's and are never here**: `relay/.gitignore` leaves
-  `allowed-origins.txt` and `allowed-hosts.txt` out, the examples name only `.example`
-  hosts, and a test holds that.
+  `allowed-origins.txt` and `allowed-hosts.txt` out. The example of the pages' list names
+  only `.example` sites, and a test holds that: which pages use a relay is someone's
+  deployment. The example of the hosts' list names public services a Linux for programming
+  needs (the owner's word, 31 December 2026: nothing about them is anyone's deployment);
+  never a host that is someone's own.
 
 ## Not here yet
 

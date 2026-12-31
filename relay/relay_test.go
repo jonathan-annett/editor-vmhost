@@ -467,7 +467,8 @@ func TestLists(t *testing.T) {
 			t.Errorf("host %q was taken", bad)
 		}
 	}
-	// The examples here are lists the relay takes, and name nobody's site.
+	// The examples here are lists the relay takes. The pages' one names nobody's site
+	// (only .example); the hosts' one names public services, which the owner allowed.
 	for _, name := range []string{"allowed-origins", "allowed-hosts"} {
 		text, err := os.ReadFile(name + ".example.txt")
 		if err != nil {
@@ -475,8 +476,8 @@ func TestLists(t *testing.T) {
 		}
 		write(name+".txt", string(text))
 		for _, line := range strings.Split(string(text), "\n") {
-			if line = strings.TrimSpace(line); line != "" && !strings.HasPrefix(line, "#") && !strings.HasSuffix(line, ".example") {
-				t.Errorf("%s.example.txt names %q: an example names only .example hosts", name, line)
+			if line = strings.TrimSpace(line); name == "allowed-origins" && line != "" && !strings.HasPrefix(line, "#") && !strings.HasSuffix(line, ".example") {
+				t.Errorf("%s.example.txt names %q: it names only .example sites", name, line)
 			}
 		}
 	}
