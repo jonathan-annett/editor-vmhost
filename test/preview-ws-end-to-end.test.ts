@@ -98,8 +98,8 @@ describe.skipIf(!canCompare).each(PAGE_FORMS)("a page's WebSocket against a real
   let editor: ReturnType<typeof editorFor>;
   afterEach(() => editor?.close());
   /** The WebSocket of a page of the box, served by the editor's own code. */
-  const previews = (order?: Parameters<typeof editorFor>[1]) => {
-    editor = editorFor(connectLocal, order);
+  const previews = (order?: Parameters<typeof editorFor>[1], age?: Parameters<typeof editorFor>[2]) => {
+    editor = editorFor(connectLocal, order, age);
     return page(form, { at: `https://preview.example/vm/${server.port}/`, controller: editor.controller, native: WebSocket }).WebSocket;
   };
 
@@ -130,6 +130,65 @@ describe.skipIf(!canCompare).each(PAGE_FORMS)("a page's WebSocket against a real
     it("leaves nothing open at the server either way", async () => {
       await run(answering, previews("goodbye first"));
       await vi.waitFor(() => expect(left()).toEqual([]), 5000);
+    });
+  });
+
+  // The script and the editor's code are not always of one version (src/preview/protocol.ts). A goodbye with no
+  // code came later, and neither mix of old and new may fail a socket that closed cleanly before.
+  describe("close() with no code, when the script and the editor's side are not of one version", () => {
+    const bare = scenario("close() with no code is answered by the server in kind");
+    const withCode = scenario("close(1000) is answered and told as clean");
+    const told = scenario("the server is told no code by close() and by close(undefined)");
+    /** What the server was told by each close() of the scenario `told`: it answers with that as its reason. */
+    const asTold = (trace: unknown) => (trace as string[]).map((line) => line.replace(/^.*?: open, close 4000 "(.*)" true$/, "$1"));
+    const said1000 = 'code 1000, reason ""';
+    const alwaysACode = [said1000, said1000, said1000, said1000, said1000, 'code 3001, reason "why"'];
+    /** What a page saw of close() when the server was told 1000: as of close(1000), but for the scenario's own note. */
+    const asWith1000 = async (WS: unknown) => JSON.parse(JSON.stringify(await run(withCode, WS)).replace("after close(1000)", "after close()")) as unknown;
+    const outline = (trace: Told[]) => trace.filter((t) => t.event).map((t) => (t.event === "close" ? `close ${t.code} ${t.wasClean}` : t.event));
+
+    it("tells the server no code when both are of now", async () => {
+      expect(asTold(await run(told, previews()))).toEqual(["no code", "no code", "no code", said1000, said1000, 'code 3001, reason "why"']);
+    });
+    it("the script of now says 1000 to an older editor, and the page is told a clean close with 1000, as before", async () => {
+      const WS = previews(undefined, "an older editor");
+      expect(asTold(await run(told, WS))).toEqual(alwaysACode);
+      expect(await run(bare, WS)).toEqual(await asWith1000(WS));
+    });
+    it("an older script says 1000 to the editor of now, and the page is told a clean close with 1000, as before", async () => {
+      const WS = previews(undefined, "an older script");
+      expect(asTold(await run(told, WS))).toEqual(alwaysACode);
+      expect(await run(bare, WS)).toEqual(await asWith1000(WS));
+    });
+    it("either mix does everything else as when both are of now", async () => {
+      const names = [withCode.name, "close() with a code and a reason of the page's own", "close() with a reason and no code", "close() with no code, answered by the server with a code of its own", "text of every length form", "the server's goodbye with no code"];
+      const now = previews();
+      for (const age of ["an older editor", "an older script"] as const) {
+        const WS = previews(undefined, age);
+        for (const name of names) {
+          const s = scenario(name);
+          expect(await run(s, WS), `${age}: ${s.name}`).toEqual(await run(s, now));
+        }
+      }
+      await vi.waitFor(() => expect(left()).toEqual([]), 5000);
+    });
+    // Why the script asks first. The older editor is stood in for (support/page-forms.ts): this holds that it
+    // refuses what the one before refused.
+    it("an older editor drops a socket that says goodbye with no code: the page would be told an error and 1006", async () => {
+      editor = editorFor(connectLocal, undefined, "an older editor");
+      const p = page(form, { at: `https://preview.example/vm/${server.port}/` });
+      const w = watch(new p.WebSocket(at("/echo")));
+      const { message, port } = p.posted.at(-1)!;
+      // Between the page and the editor: every goodbye of the page is made one with no code.
+      const between = new MessageChannel();
+      port.onmessage = (e) => between.port1.postMessage((e.data as { type: string }).type === "close" ? { type: "close" } : e.data);
+      between.port1.onmessage = (e) => port.postMessage(e.data);
+      editor.controller.postMessage(message, [between.port2]);
+      await w.opened();
+      w.socket.close();
+      expect(outline(await w.done())).toEqual(["open", "error", "close 1006 false"]);
+      port.close();
+      between.port1.close();
     });
   });
 

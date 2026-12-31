@@ -23,7 +23,8 @@ address, one with a fragment); what is asked of the editor, and that the editor 
 that extends it, a changed prototype; what `binaryType` takes and what it ignores, in every
 state of the socket, and that bytes come as the kind it names when they are given to the page; every kind of data given to `send()`, and what it
 refuses in every state of the socket (nothing, what cannot be made text, memory that is
-shared or can change its size); `close()` and its arguments; the handlers set by name
+shared or can change its size); `close()` and its arguments, and what it says to an editor's
+side that is older than the script; the handlers set by name
 (`onmessage = f`): their place among the listeners, what is taken for one, what one gives
 back, and that a handler is no listener of the page's; what the script does with
 anything the other end of the port may say, also what the editor never says; a page with
@@ -40,7 +41,8 @@ the same server, and what the page saw must be the same: the events in order wit
 fields, the socket's state at each, what was thrown. Node's own WebSocket is not a
 browser's in a few places; there the scenario says what a browser's gives (`inNode`), and
 layer 3 holds that against Chrome. Also here: the editor's `PreviewHost` with its bound on
-sockets, a page that goes away, and that no connection is left open at the server.
+sockets, a page that goes away, that no connection is left open at the server, and a script
+and an editor's side that are not of one version (below).
 
 **3. In a browser, beside the browser's own** (`scripts/ws-shim-check.mjs`,
 `npm run check:ws`). Headless Chrome, no machine and no network. One page is loaded twice:
@@ -88,7 +90,6 @@ the editor's side (`host.ts`, `websocket.ts`).
 | 3 | `close()` while connecting: when the editor hears of it before it has the connection, it connects, says a proper goodbye, and the page is told a clean close with 1000 and no error. If the server is slow to answer, the page is told nothing until the handshake's 10 s are over | error, then close with 1006, at once | the editor's side | yes |
 | 4 | A server that chooses none of the subprotocols the page offered: the socket opens, with `protocol` `""` | the connection fails (error, close 1006) | the editor's side | yes |
 | 5 | A connection that ends with no goodbye after it was open (the server went, or reset it): an `error` event, then close 1006 | close 1006 and no `error` | the script (the editor says only "not clean") | yes |
-| 6 | `close()` with no code: the server is told 1000, and the page's close event says 1000 | a goodbye with no code; the close event says 1005 when the server answers in kind | the script and the wire format | yes |
 | 7 | A goodbye from the server with a code that RFC 6455 lets no server send, other than 1005, 1006 and 1015 (below 1000, 1004, 1016 to 2999, 5000 and above): error, then close 1006 | Chrome takes any code but 1005, 1006 and 1015, and tells a clean close with it | the editor's side (`validWireCode`) | yes |
 
 ## Differences that are meant
@@ -105,6 +106,7 @@ Held as they are, by ordinary tests.
 | A server that never answers the opening request: error and close 1006 after 10 s. Chrome waits 240 s (seen by hand) | the same, for the handshake |
 | `extensions` is always `""` | the editor's client offers none (no compression), and refuses a server that uses one |
 | `close(undefined, "why")` sends 1000 and the reason. Chrome throws InvalidAccessError | the standard does not say; Node's own does as the script |
+| `close()` with no code, in a preview whose editor's side is older than the script (an editor's tab that was open before an update): the server is told 1000, and the page's close event says 1000 | such an editor's side drops a socket whose goodbye has no code; the script says one only to an editor's side that said it takes it |
 | A socket whose port the editor's side lets go with no goodbye stays open and is told nothing | the editor always says goodbye first |
 | The class has a `Symbol.hasInstance` of its own, which a browser's has not | a socket of the browser's own, given for an address that is not the box's, is to be `instanceof WebSocket` too; fault 2 is what it does to a class that extends `WebSocket` |
 
@@ -114,6 +116,26 @@ a page that goes away says goodbye with 1000, where a browser says 1001; a serve
 breaks the protocol is told so in the editor's goodbye (1002 or 1007, and the editor's
 words for what was wrong), where the page is told only an error and close 1006, as by a
 browser.
+
+## A script and an editor's side that are not of one version
+
+The script and the editor's code are released together, and are still not always of one
+version: a browser may hold an older script (the preview's service worker keeps it for when
+there is no network), and an editor's tab that was open before an update shows pages that
+load a newer one. So the messages between them only gain (`src/preview/protocol.ts`): what
+was valid stays valid and means what it meant, and what came later is said only to a side
+that takes it. The editor's side names what it takes beyond the first form of the messages
+when a socket opens (`features` on the open message, `SOCKET_FEATURES`); an older script
+does not look at it, and an older editor's side names nothing.
+
+| What came later | An older script, with the editor's side of now | The script of now, with an older editor's side |
+|---|---|---|
+| A goodbye with neither code nor reason, for `close()` with no code (`close-no-code`) | says 1000 for `close()`, as it always did: taken as before | is told of no such feature, and says 1000 as an older script does |
+
+Both mixes are held by tests named for them, in layers 1 and 2 and in
+`test/preview-websocket.test.ts`. The older side is stood in for there: an editor's side
+that names nothing and refuses a goodbye with no code, and a script that is not told what
+the editor's side takes.
 
 ## What cannot be matched
 

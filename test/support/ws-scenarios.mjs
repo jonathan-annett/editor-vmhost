@@ -432,13 +432,29 @@ export const scenarios = [
   },
   {
     name: "close() with no code is answered by the server in kind, and told as 1005",
-    expect: "fault",
-    why: "the preview's WebSocket says 1000 to the server where the page gave no code, so the page is told 1000; a browser sends a goodbye with no code and tells 1005",
+    expect: "same",
     run: (env) =>
       session(env, "/echo", (socket, w) => {
         socket.close();
         w.note(`after close(): state ${socket.readyState}`);
       }),
+  },
+  {
+    name: "close() with no code, answered by the server with a code of its own, is told with that code",
+    expect: "same",
+    run: (env) => session(env, "/tally", (socket) => socket.close()),
+  },
+  {
+    name: "the server is told no code by close() and by close(undefined), 1000 by close(1000), and a code with its reason",
+    expect: "same",
+    run: async (env) => {
+      // The server answers with what it was told, as its reason.
+      const out = [];
+      for (const [name, args] of [["close()", []], ["close(undefined)", [undefined]], ["close(undefined, undefined)", [undefined, undefined]], ["close(1000)", [1000]], ['close(1000, "")', [1000, ""]], ['close(3001, "why")', [3001, "why"]]]) {
+        out.push(`${name}: ${outline(await session(env, "/told", (socket) => socket.close(...args)))}`);
+      }
+      return out;
+    },
   },
   {
     name: "close() with a reason and no code",

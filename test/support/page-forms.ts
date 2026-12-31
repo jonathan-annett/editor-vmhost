@@ -145,8 +145,15 @@ export const connectLocal: BoxConnect = (port) =>
  * where two things race: "connection first" holds back what the page says
  * until the connection is made, "goodbye first" holds back the connection
  * until the page has said something.
+ *
+ * `age` makes one side behave as it did before a goodbye could have no code
+ * (the script and the editor's code are not always of one version):
+ * "an older editor" does not say what it takes when a socket opens, and
+ * drops a socket whose goodbye has no code, as its check of what a page
+ * sends did; "an older script" is not told what the editor takes, so the
+ * script says what one from before said: always a code.
  */
-export function editorFor(connect: BoxConnect = connectLocal, order?: "connection first" | "goodbye first") {
+export function editorFor(connect: BoxConnect = connectLocal, order?: "connection first" | "goodbye first", age?: "an older editor" | "an older script") {
   const ports = new Set<MessagePort>();
   const live = new Set<{ drop(): void }>();
   return {
@@ -170,7 +177,10 @@ export function editorFor(connect: BoxConnect = connectLocal, order?: "connectio
               made();
             }
           },
-          (down, list) => back.postMessage(down, list ?? []),
+          (down, list) => {
+            if (age && down.type === "open") return back.postMessage({ type: "open", protocol: down.protocol });
+            back.postMessage(down, list ?? []);
+          },
           () => {
             live.delete(served);
             back.close();
@@ -178,8 +188,11 @@ export function editorFor(connect: BoxConnect = connectLocal, order?: "connectio
         );
         live.add(served);
         back.onmessage = (e) => {
-          if (order === "connection first") void connected.then(() => served.up(e.data));
-          else served.up(e.data);
+          const up = e.data as { type?: unknown; code?: unknown } | null;
+          // Before a goodbye could have no code, one without was no message a page could send: null to the check.
+          const data: unknown = age === "an older editor" && up?.type === "close" && typeof up.code !== "number" ? null : e.data;
+          if (order === "connection first") void connected.then(() => served.up(data));
+          else served.up(data);
           said();
         };
         back.addEventListener("close", () => served.drop());

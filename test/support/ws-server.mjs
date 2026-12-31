@@ -198,6 +198,10 @@ export const behaviours = {
   "/tally": (conn) => ({
     close: () => conn.close(4000 + conn.got.length, conn.got.join(",").slice(0, 120)),
   }),
+  // Answers the client's goodbye with what it was told: 4000, and for a reason the code and the reason it got, or that there was none.
+  "/told": (conn) => ({
+    close: (code, reason) => conn.close(4000, code === undefined ? "no code" : `code ${code}, reason "${reason}"`),
+  }),
   // Chooses the subprotocol named (offered or not), and says which were offered.
   "/protocol": (conn, query, req) => {
     conn.text(`offered:${req.headers["sec-websocket-protocol"] ?? ""}`);

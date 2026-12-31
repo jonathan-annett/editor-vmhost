@@ -1418,6 +1418,83 @@ describe.each(PAGE_FORMS)("the page's WebSocket (%s)", (_form, form) => {
         expect(await got.until(1)).toEqual([{ type: "close", ...said }]);
       }
     });
+    // A goodbye with no code is a form of the message that came later, and the script and the editor's code are not
+    // always of one version. An editor's side that takes it says so when the socket opens (`features`); one from
+    // before says nothing, takes a goodbye only with a code, and drops a socket that sends one without.
+    describe("with no code, to an editor's side that may be older than the script", () => {
+      /** A socket the editor has opened, saying what it takes. */
+      async function openBy(p: ReturnType<typeof pageAt>, features: unknown) {
+        const s = socketOf(p);
+        const open = once(s.socket, "open");
+        s.port.postMessage({ type: "open", protocol: "", features });
+        await open;
+        return s;
+      }
+      it("says goodbye with no code to an editor's side that said it takes that, and is told 1005 when the editor says so", async () => {
+        const p = pageAt();
+        for (const args of [[], [undefined], [undefined, undefined]]) {
+          const { socket, port } = await openBy(p, ["close-no-code"]);
+          const got = heard(port);
+          const seen = told(socket);
+          socket.close(...(args as []));
+          expect(socket.readyState).toBe(2);
+          expect(await got.until(1), String(args.length)).toEqual([{ type: "close" }]);
+          expect(checkSocketUp(got.got[0])).toEqual({ type: "close" });
+          port.postMessage({ type: "close", code: 1005, reason: "", clean: true });
+          await once(socket, "close");
+          expect(seen).toEqual(['close 1005 "" true (state 3)']);
+        }
+      });
+      it("says a code that was given, and 1000 with a reason that was given alone, to such an editor's side too", async () => {
+        const p = pageAt();
+        for (const [args, said] of [[[1000], { code: 1000, reason: "" }], [[1000, undefined], { code: 1000, reason: "" }], [[1000, ""], { code: 1000, reason: "" }], [[3001, "why"], { code: 3001, reason: "why" }], [[undefined, "why"], { code: 1000, reason: "why" }], [[undefined, ""], { code: 1000, reason: "" }]] as const) {
+          const { socket, port } = await openBy(p, ["close-no-code", "something later"]);
+          const got = heard(port);
+          socket.close(...(args as unknown as [number, string]));
+          expect(await got.until(1), JSON.stringify(args)).toEqual([{ type: "close", ...said }]);
+        }
+      });
+      it("says 1000, as it always did, to an editor's side from before: one that names nothing it takes", async () => {
+        const p = pageAt();
+        const { socket, port } = await openOf(p);
+        const got = heard(port);
+        const seen = told(socket);
+        socket.close();
+        expect(await got.until(1)).toEqual([{ type: "close", code: 1000, reason: "" }]);
+        port.postMessage({ type: "close", code: 1000, reason: "", clean: true });
+        await once(socket, "close");
+        expect(seen).toEqual(['close 1000 "" true (state 3)']);
+      });
+      it("says 1000 to an editor's side that names other things, or names them in no way that is known", async () => {
+        const p = pageAt();
+        for (const features of [[], ["something else"], ["CLOSE-NO-CODE"], "close-no-code", { "close-no-code": true }, true, 1, null, [["close-no-code"]]]) {
+          const { socket, port } = await openBy(p, features);
+          const got = heard(port);
+          socket.close();
+          expect(await got.until(1), JSON.stringify(features)).toEqual([{ type: "close", code: 1000, reason: "" }]);
+        }
+      });
+      it("says 1000 while the socket is connecting: the editor's side has not said what it takes", async () => {
+        const p = pageAt();
+        const { socket, port } = socketOf(p);
+        const got = heard(port);
+        socket.close();
+        expect(await got.until(1)).toEqual([{ type: "close", code: 1000, reason: "" }]);
+        // What the editor says after that changes nothing of what was said.
+        port.postMessage({ type: "open", protocol: "", features: ["close-no-code"] });
+        await settle();
+        expect(got.got.length).toBe(1);
+      });
+      it("says goodbye with 1000 for a page that goes away, whatever the editor's side takes", async () => {
+        const p = pageAt();
+        const { port } = await openBy(p, ["close-no-code"]);
+        const got = heard(port);
+        const gone = new Promise((resolve) => port.addEventListener("close", resolve));
+        p.listeners.get("pagehide")!({} as never);
+        await gone;
+        expect(got.got).toEqual([{ type: "close", code: 1000, reason: "" }]);
+      });
+    });
     it("can be closed while connecting: it is closing at once, is never opened, and ends as the editor says", async () => {
       const p = pageAt();
       const { socket, port } = socketOf(p);

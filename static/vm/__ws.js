@@ -167,6 +167,8 @@
     #on = { open: null, message: null, error: null, close: null };
     #calls = {};
     #binaryType = "blob";
+    /** Whether the editor's side takes a goodbye with no code: it says so when the socket opens, and one from before does not. */
+    #bare = false;
 
     constructor(url, protocols = []) {
       // An address must be given, whatever it is: undefined is the address "undefined", and none at all is refused.
@@ -201,6 +203,7 @@
           if (this.#state !== 0) return; // closed while it was connecting
           this.#state = 1;
           this.#protocol = String(data.protocol || "");
+          this.#bare = Array.isArray(data.features) && data.features.includes("close-no-code");
           this.dispatchEvent(new Event("open"));
         } else if (data?.type === "message") {
           if (this.#state !== 1) return;
@@ -281,8 +284,11 @@
       if (new TextEncoder().encode(why).length > 123) throw new DOMException("The close reason is too long.", "SyntaxError");
       if (this.#state >= 2) return;
       this.#state = 2;
+      // With neither a code nor a reason the goodbye has no code, as a browser's. An editor's side that did not say it
+      // takes that would drop the socket, and one cannot have said so while the socket is connecting: it is told 1000.
+      const said = given === undefined && reason === undefined && this.#bare ? { type: "close" } : { type: "close", code: given ?? 1000, reason: why };
       // After what was sent before it.
-      this.#sends = this.#sends.then(() => this.#port?.postMessage({ type: "close", code: given ?? 1000, reason: why }));
+      this.#sends = this.#sends.then(() => this.#port?.postMessage(said));
     }
 
     /** The page is going away: say goodbye for it, as a browser would. */

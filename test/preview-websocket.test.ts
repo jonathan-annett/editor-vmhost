@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { serveSocket } from "../src/preview/host";
-import { checkSocket, checkSocketUp, MAX_SOCKET_MESSAGE, type SocketDown } from "../src/preview/protocol";
+import { checkSocket, checkSocketUp, MAX_SOCKET_MESSAGE, SOCKET_FEATURES, type SocketDown } from "../src/preview/protocol";
 import { acceptFor, clientFrame, runWebSocket, validCloseCode, type ByteDuplex } from "../src/preview/websocket";
 
 const enc = new TextEncoder();
@@ -203,6 +203,44 @@ describe("the WebSocket client", () => {
     expect(server.stream.closed).toBe(true);
   });
 
+  it("says goodbye with exactly these bytes: nothing with no code, the code alone, or the code and the reason", async () => {
+    const cases: [[number?, string?], number[]][] = [
+      [[], []],
+      [[undefined, undefined], []],
+      [[1000], [0x03, 0xe8]],
+      [[1000, ""], [0x03, 0xe8]],
+      [[3001, "why"], [0x0b, 0xb9, 0x77, 0x68, 0x79]],
+      [[4999, "\u2603"], [0x13, 0x87, 0xe2, 0x98, 0x83]],
+    ];
+    for (const [args, bytes] of cases) {
+      const server = fakeServer();
+      const c = client(server);
+      await server.handshake();
+      await c.until(1);
+      c.socket.close(...args);
+      const bye = (await server.frame())!;
+      expect([bye.opcode, ...bye.payload], JSON.stringify(args)).toEqual([8, ...bytes]);
+    }
+  });
+
+  it("reports the server's answer to a goodbye with no code: 1005 for none, or the server's own code", async () => {
+    for (const [answer, told] of [
+      [serverFrame(0x88), { close: 1005, reason: "", clean: true }],
+      [closeFrame(1000), { close: 1000, reason: "", clean: true }],
+      [closeFrame(4001, "its own"), { close: 4001, reason: "its own", clean: true }],
+    ] as const) {
+      const server = fakeServer();
+      const c = client(server);
+      await server.handshake();
+      await c.until(1);
+      c.socket.close();
+      expect((await server.frame())!.payload.length).toBe(0);
+      server.send(answer);
+      expect((await c.until(2))[1]).toEqual(told);
+      expect(await server.frame()).toBeNull(); // one goodbye, and no second
+    }
+  });
+
   it("answers the server's goodbye", async () => {
     const server = fakeServer();
     const c = client(server);
@@ -330,6 +368,32 @@ describe("a socket request from a page is hostile until checked", () => {
     }
     expect(MAX_SOCKET_MESSAGE).toBeGreaterThan(0);
   });
+  it("takes a goodbye with neither code nor reason, and no other goodbye that lacks one of them", () => {
+    expect(checkSocketUp({ type: "close" })).toEqual({ type: "close" });
+    expect(checkSocketUp({ type: "close", code: undefined, reason: undefined })).toEqual({ type: "close" });
+    // What else there is of it is not passed on.
+    expect(checkSocketUp({ type: "close", clean: true, data: "x" })).toEqual({ type: "close" });
+    for (const bad of [
+      { type: "close", reason: "" },
+      { type: "close", reason: "why" },
+      { type: "close", code: null },
+      { type: "close", code: null, reason: null },
+      { type: "close", code: undefined, reason: "" },
+      { type: "close", code: 1000 },
+      { type: "close", code: 1005 },
+      { type: "close", code: 1005, reason: "" },
+      { type: "close", code: 0, reason: "" },
+      { type: "close", code: "", reason: "" },
+      { type: "close", code: NaN },
+    ]) {
+      expect(checkSocketUp(bad), JSON.stringify(bad)).toBeNull();
+    }
+  });
+  it("takes every goodbye with a code that it took before there was one without", () => {
+    for (const [code, reason] of [[1000, ""], [1000, "bye"], [3000, ""], [4999, "x".repeat(123)]] as const) {
+      expect(checkSocketUp({ type: "close", code, reason })).toEqual({ type: "close", code, reason });
+    }
+  });
 });
 
 describe("serving a page's socket", () => {
@@ -360,7 +424,7 @@ describe("serving a page's socket", () => {
     expect(asked).toBe(3000);
     expect(head).toMatch(/^GET \/hmr HTTP\/1\.1\r\nHost: localhost:3000\r\n/);
     expect(head).toMatch(/^Origin: http:\/\/localhost:3000$/m);
-    expect(await out.until(1)).toEqual([{ type: "open", protocol: "" }]);
+    expect(await out.until(1)).toEqual([{ type: "open", protocol: "", features: [...SOCKET_FEATURES] }]);
     served.up({ type: "send", data: "ping" });
     expect(dec.decode((await server.frame())!.payload)).toBe("ping");
     server.send(serverFrame(0x81, "pong"));
@@ -449,7 +513,7 @@ describe("serving a page's socket", () => {
     serveSocket({ port: 3000, path: "/", protocols: [] }, async () => server.stream, out.push, () => {});
     await server.handshake();
     expect(await out.until(2)).toEqual([
-      { type: "open", protocol: "" },
+      { type: "open", protocol: "", features: [...SOCKET_FEATURES] },
       { type: "close", code: 1006, reason: "", clean: false },
     ]);
   });
@@ -481,6 +545,92 @@ describe("serving a page's socket", () => {
       server.send(closeFrame(1000));
       expect((await out.until(2))[1], String(bytes.slice(0, 4))).toEqual({ type: "close", code: 1000, reason: "", clean: true });
     }
+  });
+
+  describe("a goodbye with no code, and a script that may be older than the editor", () => {
+    afterEach(() => vi.useRealTimers());
+    /** A socket that is open, with the server's end and what the page is told. */
+    const opened = async () => {
+      const server = fakeServer();
+      const out = collect();
+      let done = 0;
+      const served = serveSocket({ port: 3000, path: "/", protocols: [] }, async () => server.stream, out.push, () => done++);
+      await server.handshake();
+      await out.until(1);
+      return { server, out, served, done: () => done };
+    };
+
+    it("tells the page's script, when the socket opens, that a goodbye with no code is taken", async () => {
+      const { out } = await opened();
+      expect(out.down[0]).toEqual({ type: "open", protocol: "", features: ["close-no-code"] });
+      expect(SOCKET_FEATURES).toContain("close-no-code");
+    });
+
+    it("tells the server no code for a goodbye with none, and the page 1005 when the server answers in kind", async () => {
+      const { server, out, served, done } = await opened();
+      served.up({ type: "close" });
+      const bye = (await server.frame())!;
+      expect([bye.opcode, ...bye.payload]).toEqual([8]);
+      server.send(serverFrame(0x88));
+      expect((await out.until(2))[1]).toEqual({ type: "close", code: 1005, reason: "", clean: true });
+      expect(done()).toBe(1);
+    });
+
+    it("tells the page the server's own code when it answers a goodbye with none with one", async () => {
+      const { server, out, served } = await opened();
+      served.up({ type: "close" });
+      expect((await server.frame())!.payload.length).toBe(0);
+      server.send(closeFrame(4001, "its own"));
+      expect((await out.until(2))[1]).toEqual({ type: "close", code: 4001, reason: "its own", clean: true });
+    });
+
+    it("gives up a server that never answers a goodbye with no code after 3 s, as one with a code", async () => {
+      const { server, out, served } = await opened();
+      vi.useFakeTimers();
+      served.up({ type: "close" });
+      await vi.advanceTimersByTimeAsync(2900);
+      expect(out.down.length).toBe(1);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(out.down[1]).toEqual({ type: "close", code: 1006, reason: "", clean: false });
+      vi.useRealTimers();
+      expect((await server.frame())!.payload.length).toBe(0);
+    });
+
+    // An older script, which a browser may still hold, knows nothing of a goodbye with no code: it says 1000 for
+    // close(), and its own code and reason otherwise. All of that is taken and means what it meant.
+    it("takes an older script's goodbye, which always has a code, and does with it as before", async () => {
+      for (const [code, reason, bytes] of [
+        [1000, "", [0x03, 0xe8]],
+        [3001, "why", [0x0b, 0xb9, 0x77, 0x68, 0x79]],
+      ] as const) {
+        const { server, out, served } = await opened();
+        served.up({ type: "close", code, reason });
+        const bye = (await server.frame())!;
+        expect([bye.opcode, ...bye.payload]).toEqual([8, ...bytes]);
+        server.send(closeFrame(code, reason));
+        expect((await out.until(2))[1]).toEqual({ type: "close", code, reason, clean: true });
+      }
+    });
+
+    it("says a goodbye with no code that came while connecting once the socket is open, with no code", async () => {
+      const server = fakeServer();
+      const out = collect();
+      let give!: (s: ByteDuplex) => void;
+      const served = serveSocket({ port: 3000, path: "/", protocols: [] }, () => new Promise<ByteDuplex>((r) => (give = r)), out.push, () => {});
+      served.up({ type: "close" });
+      give(server.stream);
+      await server.handshake();
+      const bye = (await server.frame())!;
+      expect([bye.opcode, ...bye.payload]).toEqual([8]);
+    });
+
+    it("still drops a page that sends a goodbye a WebSocket could not", async () => {
+      for (const bad of [{ type: "close", reason: "why" }, { type: "close", code: 1005, reason: "" }, { type: "close", code: null }]) {
+        const { out, served } = await opened();
+        served.up(bad);
+        expect((await out.until(2))[1], JSON.stringify(bad)).toEqual({ type: "close", code: 1006, reason: "", clean: false });
+      }
+    });
   });
 
   it("a page that left while connecting leaves no connection behind", async () => {

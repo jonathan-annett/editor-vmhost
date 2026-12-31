@@ -2,7 +2,7 @@
 // preview origin, and the answering of what it asks for. It knows nothing
 // of Linux: it is given a function that fetches from the box.
 
-import { BRIDGE_PATH, MAX_SOCKETS, MAX_SOCKET_MESSAGE, boxUrl, checkLook, checkRequest, checkSocket, checkSocketUp, previewLocation, type PreviewLook, type PreviewReply, type SocketDown } from "./protocol.js";
+import { BRIDGE_PATH, MAX_SOCKETS, MAX_SOCKET_MESSAGE, SOCKET_FEATURES, boxUrl, checkLook, checkRequest, checkSocket, checkSocketUp, previewLocation, type PreviewLook, type PreviewReply, type SocketDown } from "./protocol.js";
 import { runWebSocket, type ByteDuplex, type Socket } from "./websocket.js";
 
 /** Fetches from the box: `url` is http://localhost:<port>/… as seen from inside it. */
@@ -74,7 +74,7 @@ export async function answer(request: unknown, fetch: BoxFetch | null, reply: (m
 export function serveSocket(request: unknown, connect: BoxConnect | null, down: (message: SocketDown, transfer?: Transferable[]) => void, done: () => void): { up(message: unknown): void; drop(): void } {
   let socket: Socket | null = null;
   let over = false;
-  let waiting: { code: number; reason: string } | null = null;
+  let waiting: { code?: number; reason?: string } | null = null;
   const end = (code: number, reason: string, clean: boolean) => {
     if (over) return;
     over = true;
@@ -95,7 +95,8 @@ export function serveSocket(request: unknown, connect: BoxConnect | null, down: 
           { host: `localhost:${req.port}`, path: req.path, protocols: req.protocols, origin: `http://localhost:${req.port}`, maxMessage: MAX_SOCKET_MESSAGE },
           {
             onOpen: (protocol) => {
-              down({ type: "open", protocol });
+              // The page's script is told what this side takes, so that it sends nothing an older one would refuse.
+              down({ type: "open", protocol, features: [...SOCKET_FEATURES] });
               if (waiting) socket?.close(waiting.code, waiting.reason);
             },
             onMessage: (data) => (typeof data === "string" ? down({ type: "message", data }) : down({ type: "message", data }, [data])),

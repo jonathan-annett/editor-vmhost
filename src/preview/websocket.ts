@@ -43,7 +43,7 @@ export interface SocketEvents {
 export interface Socket {
   /** Sends a message. Ignored before onOpen and after closing began. */
   send(data: string | ArrayBuffer | Uint8Array): void;
-  /** Says goodbye (or, before onOpen, gives up). */
+  /** Says goodbye (or, before onOpen, gives up). With no code, a goodbye with no code and no reason, as a browser's close(). */
   close(code?: number, reason?: string): void;
   /** Drops the connection at once. */
   abort(): void;
@@ -197,9 +197,11 @@ export function runWebSocket(stream: ByteDuplex, request: SocketRequest, events:
     events.onClose(code, reason, clean);
   };
 
-  const sendClose = (code: number, reason: string) => {
+  /** The goodbye: a close frame with the code and the reason, or with nothing in it if there is no code. */
+  const sendClose = (code: number | undefined, reason: string) => {
     if (sentClose) return;
     sentClose = true;
+    if (code === undefined) return write(clientFrame(OP.CLOSE, new Uint8Array(0)));
     const text = encoder.encode(reason).subarray(0, 123);
     const payload = new Uint8Array(2 + text.length);
     payload[0] = code >>> 8;
@@ -349,7 +351,7 @@ export function runWebSocket(stream: ByteDuplex, request: SocketRequest, events:
       if (typeof data === "string") write(clientFrame(OP.TEXT, encoder.encode(data)));
       else write(clientFrame(OP.BINARY, data instanceof Uint8Array ? data : new Uint8Array(data)));
     },
-    close(code = 1000, reason = "") {
+    close(code, reason = "") {
       if (state === "connecting") return finish(1006, "", false);
       if (state !== "open") return;
       state = "closing";
