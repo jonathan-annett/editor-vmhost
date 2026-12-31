@@ -7,7 +7,8 @@ built files. A tag is never moved or deleted: a fix is a new tag.
 
 1. The version in `package.json` is the new one, on `main` (by pull request).
 2. If the surface changed, or was never approved: read `SURFACE.json`, and write your name
-   and the date in its `approved` line (by pull request, or your own commit).
+   and the date in its `approved` line. `main` takes changes by pull request only, yours
+   included: editing the file on GitHub's site makes one for you.
 3. On `main`, up to date: `npm run release`. It checks everything and makes the release
    commit, or says why not.
 4. Run the two commands it prints: they tag that commit and push it.

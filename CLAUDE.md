@@ -9,6 +9,12 @@ in it. This file is the rules. It is public: it holds rules and nothing else.
 - **Only the owner merges to `main`, and only the owner makes a `v*` tag.** An agent can
   prepare a release and cannot make one. A tag is never moved or deleted.
 - **Never edit the `approved` line of `SURFACE.json`.** It is the owner's.
+- Two rulesets of the repository hold part of this for everyone, the owner included, with
+  no exceptions: `main` takes changes by pull request only, and can be neither force-pushed
+  nor deleted; a `v*` tag, once made, can be neither moved nor deleted. **They cannot hold
+  the rest.** An agent commissioned by the owner acts on GitHub as the owner, so GitHub
+  cannot tell them apart: that an agent never merges and never tags is a rule you keep,
+  not one that is kept for you.
 - Each editor pins a tag, so nothing here reaches an editor until the owner has tagged it
   and that editor's pin is changed. A release is taken by aceedit first; jzed takes
   releases marked proven in `RELEASES.md`.
