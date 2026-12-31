@@ -28,6 +28,10 @@ It is **not finished and not released**. Nothing here is a promise of an interfa
 Only `session` imports the kernel and the terminal, so an editor can take everything else
 when its page loads and `import()` the session when the user asks for Linux.
 
+Beside the package, and not part of what an editor installs: `relay/`, a relay for the
+machine's network as one Go program (`relay/README.md`). Whoever runs it lists the pages
+that may use it and the hosts it may reach; an editor is only given its address.
+
 ## What an editor has to provide
 
 - A folder the user opened, as a `FileSystemDirectoryHandle` with write access.

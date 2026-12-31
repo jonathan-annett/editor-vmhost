@@ -1,0 +1,7 @@
+# Hosts the relay will connect to, on port 443 only. One exact host name per line:
+# no wildcards, no ports, no addresses. A name that is not here is refused without being looked up.
+# Copy this file to allowed-hosts.txt, list what the Linux in your editor needs
+# (a package registry, a code host, an API), and restart the relay.
+
+registry.example
+downloads.example
