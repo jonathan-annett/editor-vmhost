@@ -452,8 +452,7 @@ export const scenarios = [
   },
   {
     name: "close() takes a code as any number is taken: text and fractions are made whole numbers first",
-    expect: "fault",
-    why: 'the preview\'s WebSocket refuses a code that is not already a whole number ("3000", 3000.4) with InvalidAccessError; a browser converts it first',
+    expect: "same",
     run: (env) =>
       session(env, "/echo", (socket, w) => {
         w.note(`close(3000.4): ${tried(() => socket.close(3000.4))}`);
@@ -461,6 +460,103 @@ export const scenarios = [
         // Whatever was refused, the scenario ends.
         socket.close(1000);
       }),
+  },
+  {
+    name: "close() makes a whole number from 0 to 65535 of any code before it judges it, and text of any reason",
+    expect: "same",
+    inNode: {
+      why: "Node's own WebSocket makes a code that is not whole the next whole number up, and takes a BigInt",
+      own: [
+        made("/echo"),
+        opened,
+        { note: "close(NaN): DOMException: InvalidAccessError" },
+        { note: "close(Infinity): DOMException: InvalidAccessError" },
+        { note: "close(-Infinity): DOMException: InvalidAccessError" },
+        { note: "close(-1): DOMException: InvalidAccessError" },
+        { note: "close(-0.4): DOMException: InvalidAccessError" },
+        { note: "close(true): DOMException: InvalidAccessError" },
+        { note: "close(false): DOMException: InvalidAccessError" },
+        { note: "close(null): DOMException: InvalidAccessError" },
+        { note: "close(\"\"): DOMException: InvalidAccessError" },
+        { note: "close(\"abc\"): DOMException: InvalidAccessError" },
+        { note: "close(\" 3000 \"): ok" },
+        { note: "close(\"0x3e8\"): ok" },
+        { note: "close(\"1e3\"): ok" },
+        { note: "close(\"3000.6\"): ok" },
+        { note: "close([]): DOMException: InvalidAccessError" },
+        { note: "close([3000]): ok" },
+        { note: "close([3000, 1]): DOMException: InvalidAccessError" },
+        { note: "close({}): DOMException: InvalidAccessError" },
+        { note: "close(an object with valueOf 4000): ok" },
+        { note: "close(an object with toString 4001): ok" },
+        { note: "close(a Number object): ok" },
+        { note: "close(an object whose valueOf throws): RangeError: RangeError" },
+        { note: "close(999.4): DOMException: InvalidAccessError" },
+        { note: "close(999.5): DOMException: InvalidAccessError" },
+        { note: "close(1000.5): ok" },
+        { note: "close(1000.6): ok" },
+        { note: "close(2999.4): DOMException: InvalidAccessError" },
+        { note: "close(2999.5): DOMException: InvalidAccessError" },
+        { note: "close(3000.5): ok" },
+        { note: "close(3001.5): ok" },
+        { note: "close(4999.4): ok" },
+        { note: "close(4999.5): ok" },
+        { note: "close(4998.5): ok" },
+        { note: "close(66536): DOMException: InvalidAccessError" },
+        { note: "close(68536): DOMException: InvalidAccessError" },
+        { note: "close(-62536): DOMException: InvalidAccessError" },
+        { note: "close(4294968296): DOMException: InvalidAccessError" },
+        { note: "close(a symbol): TypeError: TypeError" },
+        { note: "close(a big number): TypeError: TypeError" },
+        { note: "close(1000, null): ok" },
+        { note: "close(1000, 5): ok" },
+        { note: "close(1000, an object): ok" },
+        { note: "close(1000, a list): ok" },
+        { note: "close(1000, a symbol): TypeError: TypeError" },
+        { note: "close(1000, an object whose toString throws): EvalError: EvalError" },
+        { note: "a bad code, and a reason that cannot be made text: EvalError: EvalError" },
+        { note: "a bad code, and a symbol for a reason: TypeError: TypeError" },
+        { note: "a code that cannot be made a number, and such a reason: RangeError: RangeError" },
+        { note: "a code that cannot be made a number, and a long reason: TypeError: TypeError" },
+        { note: "made a number and text in this order: the code, the reason" },
+        closed(3000, "", true),
+      ],
+    },
+    run: (env) =>
+      session(env, "/echo", (socket, w) => {
+        const fails = (error) => () => {
+          throw error;
+        };
+        // Once a code was taken the socket is closing, and a code is judged all the same.
+        const codes = [
+          ["NaN", NaN], ["Infinity", Infinity], ["-Infinity", -Infinity], ["-1", -1], ["-0.4", -0.4], ["true", true], ["false", false], ["null", null],
+          ['""', ""], ['"abc"', "abc"], ['" 3000 "', " 3000 "], ['"0x3e8"', "0x3e8"], ['"1e3"', "1e3"], ['"3000.6"', "3000.6"], ["[]", []], ["[3000]", [3000]], ["[3000, 1]", [3000, 1]],
+          ["{}", {}], ["an object with valueOf 4000", { valueOf: () => 4000 }], ["an object with toString 4001", { toString: () => "4001" }], ["a Number object", new Number(3002)],
+          ["an object whose valueOf throws", { valueOf: fails(new RangeError("the code")) }],
+          // Halfway between two whole numbers, and near it.
+          ["999.4", 999.4], ["999.5", 999.5], ["1000.5", 1000.5], ["1000.6", 1000.6], ["2999.4", 2999.4], ["2999.5", 2999.5], ["3000.5", 3000.5], ["3001.5", 3001.5], ["4999.4", 4999.4], ["4999.5", 4999.5], ["4998.5", 4998.5],
+          // Past what sixteen bits hold: 1000 and 3000 more than 65536, and less than nothing.
+          ["66536", 66536], ["68536", 68536], ["-62536", -62536], ["4294968296", 4294968296], ["a symbol", Symbol("code")], ["a big number", BigInt(3000)],
+        ];
+        for (const [name, code] of codes) w.note(`close(${name}): ${tried(() => socket.close(code))}`);
+        const reasons = [["null", null], ["5", 5], ["an object", {}], ["a list", ["a", "b"]], ["a symbol", Symbol("reason")], ["an object whose toString throws", { toString: fails(new EvalError("the reason")) }]];
+        for (const [name, reason] of reasons) w.note(`close(1000, ${name}): ${tried(() => socket.close(1000, reason))}`);
+        // Both are converted, the code first, before either is judged.
+        w.note(`a bad code, and a reason that cannot be made text: ${tried(() => socket.close(5, { toString: fails(new EvalError("the reason")) }))}`);
+        w.note(`a bad code, and a symbol for a reason: ${tried(() => socket.close(5, Symbol("reason")))}`);
+        w.note(`a code that cannot be made a number, and such a reason: ${tried(() => socket.close({ valueOf: fails(new RangeError("the code")) }, { toString: fails(new EvalError("the reason")) }))}`);
+        w.note(`a code that cannot be made a number, and a long reason: ${tried(() => socket.close(Symbol("code"), "x".repeat(124)))}`);
+        const order = [];
+        socket.close({ valueOf: () => (order.push("the code"), 1000) }, { toString: () => (order.push("the reason"), "") });
+        w.note(`made a number and text in this order: ${order.join(", ")}`);
+        socket.close(1000);
+      }),
+  },
+  {
+    name: "the reason of a close() that was converted reaches the server and comes back",
+    expect: "same",
+    inNode: { why: "Node's own WebSocket makes a code that is not whole the next whole number up", own: [made("/echo"), opened, closed(3001, "named", true)] },
+    run: (env) => session(env, "/echo", (socket) => socket.close("3001.4", { toString: () => "named" })),
   },
   {
     name: "close() twice, and after the socket has closed, does nothing more",
@@ -927,8 +1023,7 @@ export const scenarios = [
   },
   {
     name: "subprotocols are taken as text is taken: a number, null, and anything that can be gone through",
-    expect: "fault",
-    why: "the preview's WebSocket throws a TypeError for a value that is neither text nor a list (5, null, an object); a browser takes it as its text, which for an object is no valid subprotocol (SyntaxError)",
+    expect: "same",
     inNode: { why: "Node's own WebSocket takes an object for options of its own", own: ["a number: offered:5", "null: offered:null", "an object: DOMException: SyntaxError", "a set: offered:a, b", "numbers in a list: offered:1, 2"] },
     run: async (env) => {
       const out = [];
@@ -944,6 +1039,108 @@ export const scenarios = [
         socket.close(1000);
         out.push(`${name}: ${(await w.done()).find((t) => t.event === "message")?.data}`);
       }
+      return out;
+    },
+  },
+  {
+    name: "subprotocols are converted before they are judged: what can be gone through entry by entry, anything else as one text",
+    expect: "same",
+    inNode: {
+      why: "Node's own WebSocket takes an object that cannot be gone through for options of its own",
+      own: [
+        "undefined: offered:",
+        "true: offered:true",
+        "a fraction: offered:5.5",
+        "a generator: offered:x, y",
+        "a String object: offered:a, b",
+        "a String object of one letter twice: DOMException: SyntaxError",
+        "a list of what is not text: offered:1, true, null, undefined, named",
+        "a list of lists: offered:a, b",
+        "a list with a list of two: DOMException: SyntaxError",
+        "an object with a toString: offered:named",
+        "a function: DOMException: SyntaxError",
+        "a list with a hole in place of a length: DOMException: SyntaxError",
+        "an object whose way through is null: DOMException: SyntaxError",
+        "an object whose way through is no function: TypeError: TypeError",
+        "an object whose way through gives no object: TypeError: TypeError",
+        "an object whose way through gives a step that is no object: TypeError: TypeError",
+        "a symbol: TypeError: TypeError",
+        "a symbol in a list: TypeError: TypeError",
+        "a big number: offered:7",
+        "an object whose toString throws: RangeError: RangeError",
+        "an entry whose toString throws: RangeError: RangeError",
+        "a way through that throws: RangeError: RangeError",
+        "an entry that cannot be made text, before one that is there twice: RangeError: RangeError",
+        "an address and subprotocols that both cannot be made text: EvalError: EvalError",
+        "an address that is none, and a symbol: TypeError: TypeError",
+        "gone through: the address, the way through, next, a, next, b, next",
+        "what is gone through and left early, at an entry that cannot be made text, is not told",
+      ],
+    },
+    run: async (env) => {
+      const fails = (error) => () => {
+        throw error;
+      };
+      const out = [];
+      // What is given, and the first of what is to be offered (which the server then chooses), if any.
+      const cases = [
+        ["undefined", undefined, null],
+        ["true", true, "true"],
+        ["a fraction", 5.5, "5.5"],
+        ["a generator", (function* () {
+          yield "x";
+          yield "y";
+        })(), "x"],
+        ["a String object", new String("ab"), "a"],
+        ["a String object of one letter twice", new String("aa")],
+        ["a list of what is not text", [1, true, null, undefined, { toString: () => "named" }], "1"],
+        ["a list of lists", [["a"], ["b"]], "a"],
+        ["a list with a list of two", [["a", "b"]]],
+        ["an object with a toString", { toString: () => "named" }, "named"],
+        ["a function", () => "a"],
+        ["a list with a hole in place of a length", { length: 1, 0: "a" }],
+        ["an object whose way through is null", { [Symbol.iterator]: null }],
+        ["an object whose way through is no function", { [Symbol.iterator]: 5 }],
+        ["an object whose way through gives no object", { [Symbol.iterator]: () => 5 }],
+        ["an object whose way through gives a step that is no object", { [Symbol.iterator]: () => ({ next: () => 5 }) }],
+        ["a symbol", Symbol("a")],
+        ["a symbol in a list", [Symbol("a")]],
+        ["a big number", BigInt(7), "7"],
+        ["an object whose toString throws", { toString: fails(new RangeError("the subprotocols")) }],
+        ["an entry whose toString throws", ["a", { toString: fails(new RangeError("an entry")) }]],
+        ["a way through that throws", { [Symbol.iterator]: fails(new RangeError("the way through")) }],
+        ["an entry that cannot be made text, before one that is there twice", [{ toString: fails(new RangeError("an entry")) }, "a", "a"]],
+      ];
+      for (const [name, protocols, first] of cases) {
+        let socket;
+        const did = tried(() => (socket = new env.WebSocket(env.at(first == null ? "/protocol" : `/protocol?pick=${first}`), protocols)));
+        if (!socket) {
+          out.push(`${name}: ${did}`);
+          continue;
+        }
+        const w = watch(socket);
+        await w.messages(1);
+        socket.close(1000);
+        out.push(`${name}: ${(await w.done()).find((t) => t.event === "message")?.data}`);
+      }
+      // The address is made text first, then the subprotocols, and only then is either judged.
+      out.push(`an address and subprotocols that both cannot be made text: ${tried(() => new env.WebSocket({ toString: fails(new EvalError("the address")) }, { toString: fails(new RangeError("the subprotocols")) }))}`);
+      out.push(`an address that is none, and a symbol: ${tried(() => new env.WebSocket("ws://", Symbol("a")))}`);
+      const order = [];
+      const address = env.at("/protocol?pick=a");
+      const entry = (value) => ({ toString: () => (order.push(value), value) });
+      const steps = [entry("a"), entry("b")];
+      const socket = new env.WebSocket({ toString: () => (order.includes("the address") || order.push("the address"), address) }, {
+        [Symbol.iterator]: () => (order.push("the way through"), { next: () => (order.push("next"), steps.length ? { value: steps.shift(), done: false } : { done: true }) }),
+      });
+      const w = watch(socket);
+      await w.messages(1);
+      socket.close(1000);
+      await w.done();
+      out.push(`gone through: ${order.join(", ")}`);
+      const told = [];
+      tried(() => new env.WebSocket(address, { [Symbol.iterator]: () => ({ next: () => ({ value: { toString: fails(new RangeError("an entry")) }, done: false }), return: () => (told.push("told"), {}) }) }));
+      out.push(`what is gone through and left early, at an entry that cannot be made text, is ${told.length ? "told" : "not told"}`);
       return out;
     },
   },

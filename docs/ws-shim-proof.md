@@ -88,7 +88,6 @@ the editor's side (`host.ts`, `websocket.ts`).
 | 8 | A handler set by name (`onmessage = f`) that is replaced is called after listeners added since. A function that is both the handler and a listener is called once, and `onmessage = null` takes the listener off too | the handler keeps its place; the function is called twice; the listener stays | the script | yes |
 | 9 | `binaryType` keeps any value put there (`"nodebuffer"`), and then gives Blobs | ignores a value it does not know | the script | yes |
 | 10 | What a browser refuses and the script takes: an address with a fragment (dropped, and connected); no address at all (connects to `undefined` beside the page); `send()` with nothing (sends `"undefined"`); a view of shared memory given to `send()` (nothing sent, nothing thrown) | SyntaxError; TypeError; TypeError; TypeError | the script | yes |
-| 11 | What a browser takes and the script refuses: subprotocols that are a number, `null` (TypeError; a browser takes their text), an object (TypeError; a browser: SyntaxError); `close("3001")`, `close(3000.4)` (InvalidAccessError) | converts first | the script | yes |
 
 ## Differences that are meant
 
@@ -127,6 +126,10 @@ a page that goes away says goodbye with 1000, where a browser says 1001.
 
 - Any browser but Chrome. Firefox and Safari have a WebSocket of their own, and may differ
   from Chrome where the standard leaves room.
+- A close code that is not a whole number, in any browser but Chrome. What is given to the
+  constructor and to `close()` is converted as Web IDL says before it is judged, but for
+  this: Chrome drops the fraction of a code (`close(2999.5)` is refused, `close(4999.5)`
+  taken) where Web IDL rounds it, and the script does as Chrome.
 - A page kept for the back and forward buttons and shown again. The script says goodbye for
   its sockets at `pagehide` and does not tell the page: layer 1 holds that as it is.
 - A `WebSocket` made in a worker of the page, or in a frame the page made without an

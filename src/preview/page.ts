@@ -23,6 +23,41 @@ export interface PageLogEntry {
 const LOCAL = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const TOKEN = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/;
 
+/** A value as text, as Web IDL makes a DOMString: a symbol is none, and what the value's own code throws is let through. */
+const text = (value: unknown): string => `${value as string}`;
+
+/**
+ * The subprotocols, as Web IDL converts (DOMString or sequence<DOMString>): an object that can be gone through is
+ * a list, each entry made text; anything else is one text (5 is "5", null is "null").
+ */
+function offered(protocols: unknown): string[] {
+  if ((typeof protocols !== "object" && typeof protocols !== "function") || protocols === null) return [text(protocols)];
+  const method = (protocols as { [Symbol.iterator]?: unknown })[Symbol.iterator];
+  if (method === undefined || method === null) return [text(protocols)];
+  if (typeof method !== "function") throw new TypeError("The subprotocols cannot be gone through.");
+  const iterator = method.call(protocols);
+  if (Object(iterator) !== iterator) throw new TypeError("The subprotocols cannot be gone through.");
+  const next = iterator.next;
+  const list: string[] = [];
+  for (;;) {
+    const step = next.call(iterator);
+    if (Object(step) !== step) throw new TypeError("The subprotocols cannot be gone through.");
+    if (step.done) return list;
+    list.push(text(step.value));
+  }
+}
+
+/**
+ * A close code, as a browser converts it. The standard gives close() a [Clamp] unsigned short: the code is made a
+ * number as any value is ("3001" is 3001, null is 0, a symbol or a BigInt is a TypeError), no number is 0, and it
+ * is held between 0 and 65535. Web IDL then rounds to the nearest whole number; Chrome, which is the measure
+ * (npm run check:ws), drops the fraction instead (2999.5 is 2999), and so does this.
+ */
+function clamped(code: unknown): number {
+  const x = Math.trunc(Math.min(Math.max(+(code as number), 0), 65535));
+  return Number.isNaN(x) ? 0 : x;
+}
+
 /** A value as the console would show it, more or less. */
 export function shown(value: unknown): string {
   if (typeof value === "string") return value;
@@ -118,7 +153,7 @@ export function installPage(win: PageWindow): void {
       const to = boxSocket(url, win.location);
       // Not the box's: the browser's own, which also reports a bad address as it always does.
       if (!to) return new Native!(url, protocols) as unknown as PreviewWebSocket;
-      const list = typeof protocols === "string" ? [protocols] : [...protocols].map(String);
+      const list = offered(protocols);
       if (list.some((p, i) => !TOKEN.test(p) || list.indexOf(p) !== i)) throw new DOMException("The subprotocols are not valid.", "SyntaxError");
       super();
       this.#url = to.href;
@@ -204,15 +239,18 @@ export function installPage(win: PageWindow): void {
 
     // Neither argument is needed: close.length is 0, as the browser's own.
     close(code: number | undefined = undefined, reason: string | undefined = undefined): void {
-      if (code !== undefined && !(code === 1000 || (Number.isInteger(code) && code >= 3000 && code <= 4999))) {
+      if (!(#state in this)) throw new TypeError("Illegal invocation");
+      // Both are converted before either is judged, the code first.
+      const given = code === undefined ? undefined : clamped(code);
+      const why = reason === undefined ? "" : text(reason);
+      if (given !== undefined && !(given === 1000 || (given >= 3000 && given <= 4999))) {
         throw new DOMException("The close code must be 1000, or between 3000 and 4999.", "InvalidAccessError");
       }
-      const why = reason === undefined ? "" : String(reason);
       if (new TextEncoder().encode(why).length > 123) throw new DOMException("The close reason is too long.", "SyntaxError");
       if (this.#state >= 2) return;
       this.#state = 2;
       // After what was sent before it.
-      this.#sends = this.#sends.then(() => this.#port?.postMessage({ type: "close", code: code ?? 1000, reason: why }));
+      this.#sends = this.#sends.then(() => this.#port?.postMessage({ type: "close", code: given ?? 1000, reason: why }));
     }
 
     /** The page is going away: say goodbye for it, as a browser would. */

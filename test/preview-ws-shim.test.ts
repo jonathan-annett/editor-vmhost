@@ -190,6 +190,77 @@ describe.each(PAGE_FORMS)("the page's WebSocket (%s)", (_form, form) => {
       // A String object is gone through letter by letter, as a browser does with it.
       expect(offered(new String("ab"))).toEqual(["a", "b"]);
     });
+    it("makes text of subprotocols that are neither text nor to be gone through, and judges that", () => {
+      const p = pageAt();
+      const offered = (protocols: unknown) => socketOf(p, "/ws", protocols).message.socket.protocols;
+      expect(offered(5)).toEqual(["5"]);
+      expect(offered(null)).toEqual(["null"]);
+      expect(offered(true)).toEqual(["true"]);
+      expect(offered(5.5)).toEqual(["5.5"]);
+      expect(offered(BigInt(7))).toEqual(["7"]);
+      expect(offered({ toString: () => "named" })).toEqual(["named"]);
+      // An object whose way through is null or not there is not gone through, whatever else it has.
+      expect(offered({ [Symbol.iterator]: null, toString: () => "plain" })).toEqual(["plain"]);
+      expect(offered({ length: 1, 0: "a", toString: () => "no-list" })).toEqual(["no-list"]);
+      const before = p.posted.length;
+      // The text of an object, of a function and of a list of two is no subprotocol.
+      for (const bad of [{}, () => "a", { length: 1, 0: "a" }, new Date(0), [["a", "b"]]]) {
+        const e = thrown(() => new p.WebSocket("/ws", bad as never));
+        expect([e instanceof DOMException, e?.name], String(bad)).toEqual([true, "SyntaxError"]);
+      }
+      expect(p.posted.length).toBe(before);
+    });
+    it("goes through subprotocols as a browser does: the way through once, each entry made text as it comes", () => {
+      const p = pageAt();
+      const order: string[] = [];
+      const entry = (value: string) => ({ toString: () => (order.push(value), value) });
+      const steps = [entry("a"), entry("b")];
+      const list = {
+        get [Symbol.iterator]() {
+          order.push("asked for the way through");
+          return () => (order.push("the way through"), { next: () => (order.push("next"), steps.length ? { value: steps.shift(), done: false } : { done: true }) });
+        },
+      };
+      expect(socketOf(p, "/ws", list).message.socket.protocols).toEqual(["a", "b"]);
+      expect(order).toEqual(["asked for the way through", "the way through", "next", "a", "next", "b", "next"]);
+      // The entries of a list, a set and a list of lists, as text.
+      const offered = (protocols: unknown) => socketOf(p, "/ws", protocols).message.socket.protocols;
+      expect(offered([1, true, null, undefined, { toString: () => "named" }])).toEqual(["1", "true", "null", "undefined", "named"]);
+      expect(offered(new Set([1, 2]))).toEqual(["1", "2"]);
+      expect(offered([["a"], ["b"]])).toEqual(["a", "b"]);
+      expect(offered(new Map([["a", 1]]).keys())).toEqual(["a"]);
+    });
+    it("lets through what a page's own code throws while its subprotocols are made text, and throws a TypeError for what cannot be", () => {
+      const p = pageAt();
+      const fails = (error: Error) => () => {
+        throw error;
+      };
+      const mine = new RangeError("the page's own");
+      const left: string[] = [];
+      const cases: unknown[] = [
+        { toString: fails(mine) },
+        ["a", { toString: fails(mine) }],
+        { [Symbol.iterator]: fails(mine) },
+        { [Symbol.iterator]: () => ({ next: fails(mine) }) },
+        // Thrown before the entries are judged: "a" twice is not what is wrong here.
+        [{ toString: fails(mine) }, "a", "a"],
+        // What is gone through is not told that it was left early.
+        { [Symbol.iterator]: () => ({ next: () => ({ value: { toString: fails(mine) }, done: false }), return: () => (left.push("told"), {}) }) },
+      ];
+      for (const [i, bad] of cases.entries()) expect(thrown(() => new p.WebSocket("/ws", bad as never)), String(i)).toBe(mine);
+      expect(left).toEqual([]);
+      for (const bad of [Symbol("a"), [Symbol("a")], { [Symbol.iterator]: 5 }, { [Symbol.iterator]: () => 5 }, { [Symbol.iterator]: () => ({ next: () => 5 }) }, { [Symbol.iterator]: () => ({}) }]) {
+        const e = thrown(() => new p.WebSocket("/ws", bad as never));
+        expect([e instanceof TypeError, e instanceof DOMException], String(bad === Object(bad) ? Object.keys(bad) : "a symbol")).toEqual([true, false]);
+      }
+      expect(p.posted).toEqual([]);
+      expect(kept(p)).toEqual([]);
+      // For an address that is not the box's the browser's own converts them: they are given to it as they are.
+      const generator = (function* () {
+        yield "a";
+      })();
+      expect((new p.WebSocket("wss://example.com/", generator as never) as unknown as StandInNative).protocols).toBe(generator);
+    });
     it("refuses subprotocols that are not valid with a SyntaxError, before anything is asked of the editor", () => {
       const p = pageAt();
       for (const bad of [["a b"], ["a", "a"], [""], "", "a,b", ["a/b"], ["caf\u00e9"], ["a\u0000"], ['"a"'], ["a", "b", "a"], [null, null], [{}]]) {
@@ -784,6 +855,75 @@ describe.each(PAGE_FORMS)("the page's WebSocket (%s)", (_form, form) => {
       const { socket } = await openOf(p);
       expect(thrown(() => socket.close(1000, "\ud83d".repeat(41)))).toBeNull();
       expect(thrown(() => (socketOf(p).socket.close(1000, "\ud83d".repeat(42)), 0))?.name).toBe("SyntaxError");
+    });
+    it("makes a whole number from 0 to 65535 of a code before it judges it, and tells the editor that number", async () => {
+      const p = pageAt();
+      // What is given, and the code the editor is told.
+      for (const [code, as] of [[3000.4, 3000], ["3001", 3001], [4999.9, 4999], [1000.9, 1000], ["1e3", 1000], ["0x3e8", 1000], [" 3000 ", 3000], [[3005], 3005], [{ valueOf: () => 4000 }, 4000], [{ toString: () => "4001" }, 4001], [new Number(3002), 3002]] as const) {
+        const { socket, port } = await openOf(p);
+        const got = heard(port);
+        socket.close(code as never, "why");
+        expect(await got.until(1), String(code)).toEqual([{ type: "close", code: as, reason: "why" }]);
+        expect(checkSocketUp(got.got[0]), String(code)).not.toBeNull();
+      }
+      const { socket, port } = await openOf(p);
+      const got = heard(port);
+      // The fraction is dropped, as Chrome does: 999.9 is 999. More than 65535 is 65535, less than 0 is 0, and no number is 0.
+      for (const code of [999.9, 2999.9, 5000.5, -0.4, "abc", "", "3000 1", true, false, {}, [], [3000, 1], 66536, 68536, -62536, 4294968296, -Infinity]) {
+        const e = thrown(() => socket.close(code as never));
+        expect([e instanceof DOMException, e?.name], String(code)).toEqual([true, "InvalidAccessError"]);
+      }
+      for (const code of [Symbol("code"), BigInt(3000)]) {
+        const e = thrown(() => socket.close(code as never));
+        expect([e instanceof TypeError, e instanceof DOMException], String(code)).toEqual([true, false]);
+      }
+      expect(socket.readyState).toBe(1);
+      await settle();
+      expect(got.got).toEqual([]);
+    });
+    it("converts the code, then the reason, and only then judges them: what a page's own code throws comes first", async () => {
+      const p = pageAt();
+      const { socket, port } = await openOf(p);
+      const got = heard(port);
+      const fails = (error: Error) => () => {
+        throw error;
+      };
+      const ofCode = new RangeError("the code");
+      const ofReason = new EvalError("the reason");
+      expect(thrown(() => socket.close({ valueOf: fails(ofCode) } as never))).toBe(ofCode);
+      expect(thrown(() => socket.close(1000, { toString: fails(ofReason) } as never))).toBe(ofReason);
+      expect(thrown(() => socket.close({ valueOf: fails(ofCode) } as never, { toString: fails(ofReason) } as never))).toBe(ofCode);
+      // A code that is refused, and a reason that cannot be made text: the reason's.
+      expect(thrown(() => socket.close(5, { toString: fails(ofReason) } as never))).toBe(ofReason);
+      expect(thrown(() => socket.close(5, Symbol("reason") as never))).toBeInstanceOf(TypeError);
+      expect(thrown(() => socket.close(Symbol("code") as never, "x".repeat(124)))).toBeInstanceOf(TypeError);
+      expect(thrown(() => socket.close(1000, Symbol("reason") as never))).toBeInstanceOf(TypeError);
+      // Something that is no socket is refused before anything is converted.
+      const order: string[] = [];
+      const code = { valueOf: () => (order.push("the code"), 3000) };
+      const reason = { toString: () => (order.push("the reason"), "done") };
+      expect(thrown(() => p.WebSocket.prototype.close.call({} as WebSocket, code as never, reason as never))).toBeInstanceOf(TypeError);
+      expect(order).toEqual([]);
+      expect(socket.readyState).toBe(1);
+      await settle();
+      expect(got.got).toEqual([]);
+      socket.close(code as never, reason as never);
+      expect(order).toEqual(["the code", "the reason"]);
+      expect(await got.until(1)).toEqual([{ type: "close", code: 3000, reason: "done" }]);
+      // A socket that is closing or closed converts and judges a code all the same, and says nothing more.
+      expect(thrown(() => socket.close("5" as never))?.name).toBe("InvalidAccessError");
+      expect(thrown(() => socket.close("3000.5" as never))).toBeNull();
+      await settle();
+      expect(got.got.length).toBe(1);
+    });
+    it("takes undefined for a code or a reason as if it was not given", async () => {
+      const p = pageAt();
+      for (const [args, said] of [[[undefined, undefined], { code: 1000, reason: "" }], [[undefined, "why"], { code: 1000, reason: "why" }], [[3000, undefined], { code: 3000, reason: "" }]] as const) {
+        const { socket, port } = await openOf(p);
+        const got = heard(port);
+        socket.close(...(args as unknown as [number, string]));
+        expect(await got.until(1)).toEqual([{ type: "close", ...said }]);
+      }
     });
     it("can be closed while connecting: it is closing at once, is never opened, and ends as the editor says", async () => {
       const p = pageAt();
