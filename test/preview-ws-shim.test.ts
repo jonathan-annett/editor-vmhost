@@ -172,6 +172,66 @@ describe.each(PAGE_FORMS)("the page's WebSocket (%s)", (_form, form) => {
       expect(thrown(() => (p.WebSocket as unknown as (url: string) => void)("/ws"))).toBeInstanceOf(TypeError);
       expect(p.posted).toEqual([]);
     });
+    it("cannot be made without an address, and takes undefined for an address like any other value", () => {
+      const p = pageAt();
+      const none = thrown(() => new p.WebSocket());
+      expect(none).toBeInstanceOf(TypeError);
+      // A symbol is no text, as anywhere.
+      expect(thrown(() => new p.WebSocket(Symbol("an address")))).toBeInstanceOf(TypeError);
+      expect(thrown(() => new p.WebSocket(Symbol("an address"), ["a"]))).toBeInstanceOf(TypeError);
+      expect(p.posted).toEqual([]);
+      // What counts is whether an address was given, not what it is.
+      for (const [given, path] of [[undefined, "/app/undefined"], [null, "/app/null"]] as const) {
+        const socket = new p.WebSocket(given);
+        const { message, port } = p.posted.at(-1) as Posted;
+        ports.push(port);
+        expect(message.socket).toMatchObject({ port: 8000, path });
+        expect(socket.url).toBe(`wss://preview.example/vm/8000${path}`);
+      }
+      expect(p.posted.length).toBe(2);
+      expect(p.WebSocket.length).toBe(1);
+    });
+    it("refuses an address of the box that has a fragment, and asks the editor for nothing", () => {
+      const p = pageAt("https://preview.example/vm/8000/app/index.html?tab=1#top");
+      for (const url of ["/ws#part", "/ws#", "#", "#part", "?x=1#part", "ws#a#b", "/vm/3000/hmr#part", "ws://localhost:5173/#part", "http://localhost:5173#", "wss://preview.example/secure#part", new URL("ws://localhost:9000/x#part"), { toString: () => "/from-text#part" }]) {
+        const refused = thrown(() => new p.WebSocket(url));
+        expect(refused, String(url)).toBeInstanceOf(DOMException);
+        expect([refused!.name, refused!.code], String(url)).toEqual(["SyntaxError", 12]);
+      }
+      expect(p.posted).toEqual([]);
+      // The page's own address may have one, and a "#" written as %23 is none.
+      expect(socketOf(p, "").message.socket.path).toBe("/app/index.html?tab=1");
+      expect(socketOf(p, "/ws?x=%23part").message.socket.path).toBe("/ws?x=%23part");
+    });
+    it("makes the subprotocols text before it refuses a fragment, and refuses the fragment before the subprotocols", () => {
+      const p = pageAt();
+      const mine = new RangeError("the subprotocols");
+      expect(thrown(() => new p.WebSocket("/ws#part", { toString: () => { throw mine; } }))).toBe(mine);
+      expect(thrown(() => new p.WebSocket("/ws#part", "not valid"))?.name).toBe("SyntaxError");
+      expect(thrown(() => new p.WebSocket("/ws#part", Symbol("a")))).toBeInstanceOf(TypeError);
+      expect(p.posted).toEqual([]);
+    });
+    it("leaves an address with a fragment that is not the box's to the browser's own, which refuses it", () => {
+      const p = pageAt();
+      for (const url of ["wss://example.com/x#part", "ftp://localhost/#part", "ws://preview.example:81/x#"]) {
+        const other = new p.WebSocket(url) as unknown as StandInNative;
+        expect(other, url).toBeInstanceOf(StandInNative);
+        expect(other.url, url).toBe(url);
+      }
+      expect(p.posted).toEqual([]);
+    });
+    it("makes the address text once, and gives the browser's own the text", () => {
+      const p = pageAt();
+      let asked = 0;
+      const elsewhere = { toString: () => (asked++, "wss://example.com/x") };
+      const other = new p.WebSocket(elsewhere, ["a"]) as unknown as StandInNative;
+      expect(other).toBeInstanceOf(StandInNative);
+      expect([asked, other.url]).toEqual([1, "wss://example.com/x"]);
+      expect((new p.WebSocket(new URL("wss://example.com/y")) as unknown as StandInNative).url).toBe("wss://example.com/y");
+      asked = 0;
+      const { socket } = socketOf(p, { toString: () => (asked++, "/ws") });
+      expect([asked, socket.url]).toEqual([1, "wss://preview.example/ws"]);
+    });
     it("offers the subprotocols a page names, from one string or anything that can be gone through", () => {
       const p = pageAt();
       const offered = (protocols: unknown) => socketOf(p, "/ws", protocols).message.socket.protocols;
@@ -746,6 +806,76 @@ describe.each(PAGE_FORMS)("the page's WebSocket (%s)", (_form, form) => {
       expect(thrown(() => socket.send("when closed"))).toBeNull();
       await settle();
       expect(got.got).toEqual([{ type: "close", code: 1000, reason: "" }]);
+    });
+    it("cannot be called with nothing, in any state, and takes undefined like any other value", async () => {
+      const p = pageAt();
+      const { socket, port } = socketOf(p);
+      const got = heard(port);
+      const nothing = () => thrown(() => (socket.send as () => void)());
+      // While connecting it is the missing argument that is told, not the state.
+      expect(nothing()).toBeInstanceOf(TypeError);
+      expect(thrown(() => socket.send(undefined as never))?.name).toBe("InvalidStateError");
+      port.postMessage({ type: "open", protocol: "" });
+      await once(socket, "open");
+      expect(nothing()).toBeInstanceOf(TypeError);
+      socket.send(undefined as never);
+      (socket.send as unknown as (...all: unknown[]) => void)(undefined, "more");
+      expect(await got.until(2)).toEqual([{ type: "send", data: "undefined" }, { type: "send", data: "undefined" }]);
+      socket.close(1000);
+      expect(nothing()).toBeInstanceOf(TypeError);
+      port.postMessage({ type: "close", code: 1000, reason: "", clean: true });
+      await once(socket, "close");
+      expect(nothing()).toBeInstanceOf(TypeError);
+      expect(thrown(() => socket.send(undefined as never))).toBeNull();
+      expect(p.WebSocket.prototype.send.length).toBe(1);
+      // On what is no socket of the page, that is what is wrong, with or without something to send.
+      expect(thrown(() => p.WebSocket.prototype.send.call({} as never, "x"))).toBeInstanceOf(TypeError);
+      expect(thrown(() => (p.WebSocket.prototype.send as () => void).call({}))).toBeInstanceOf(TypeError);
+    });
+    it("refuses what cannot be made text before it looks at the socket's state", async () => {
+      const p = pageAt();
+      const { socket, port } = socketOf(p);
+      const got = heard(port);
+      const mine = new RangeError("the data");
+      const refused = () => [thrown(() => socket.send(Symbol("a") as never))?.constructor, thrown(() => socket.send({ toString: () => { throw mine; } } as never))];
+      expect(refused()).toEqual([TypeError, mine]);
+      port.postMessage({ type: "open", protocol: "" });
+      await once(socket, "open");
+      expect(refused()).toEqual([TypeError, mine]);
+      socket.close(1000);
+      expect(refused()).toEqual([TypeError, mine]);
+      port.postMessage({ type: "close", code: 1000, reason: "", clean: true });
+      await once(socket, "close");
+      expect(refused()).toEqual([TypeError, mine]);
+      await settle();
+      expect(got.got).toEqual([{ type: "close", code: 1000, reason: "" }]);
+    });
+    it("refuses memory that is shared between threads, itself and under a view, and memory that can change its size", async () => {
+      const p = pageAt();
+      const { socket, port } = socketOf(p);
+      const got = heard(port);
+      const shared = new SharedArrayBuffer(8);
+      // Also memory a page has no name for the kind of: a page that is not isolated has no SharedArrayBuffer.
+      const unnamed = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true }).buffer;
+      const growing = new (ArrayBuffer as unknown as new (length: number, options: { maxByteLength: number }) => ArrayBuffer)(8, { maxByteLength: 16 });
+      const all: unknown[] = [new Uint8Array(shared, 0, 4), new Uint8Array(shared, 0, 0), new DataView(shared, 2, 2), new Float64Array(shared), shared, new Uint8Array(unnamed, 0, 4), unnamed, growing, new Uint8Array(growing), new DataView(growing)];
+      const refused = () => all.map((data) => thrown(() => socket.send(data as never))?.constructor);
+      const each = all.map(() => TypeError);
+      // In every state, and before the state is told.
+      expect(refused()).toEqual(each);
+      port.postMessage({ type: "open", protocol: "" });
+      await once(socket, "open");
+      expect(refused()).toEqual(each);
+      // What follows is sent, and memory that is neither is taken as ever.
+      socket.send(new Uint8Array(new ArrayBuffer(2)));
+      socket.send("after");
+      expect(await got.until(2)).toEqual([{ type: "send", data: new ArrayBuffer(2) }, { type: "send", data: "after" }]);
+      socket.close(1000);
+      expect(refused()).toEqual(each);
+      port.postMessage({ type: "close", code: 1000, reason: "", clean: true });
+      await once(socket, "close");
+      expect(refused()).toEqual(each);
+      expect(socket.readyState).toBe(3);
     });
     it("drops a Blob that cannot be read, and sends what follows", async () => {
       const p = pageAt();

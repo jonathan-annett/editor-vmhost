@@ -58,6 +58,37 @@ function clamped(code: unknown): number {
   return Number.isNaN(x) ? 0 : x;
 }
 
+/**
+ * What send() is given, as Web IDL takes it (a Blob, an ArrayBuffer, a view of one, or else text): text and bytes
+ * as they are, anything else made text. Memory that is shared between threads is refused, itself or under a view,
+ * and so is memory that can change its size.
+ */
+function sendable(data: unknown): string | Blob | ArrayBuffer | ArrayBufferView<ArrayBuffer> {
+  if (typeof data === "string" || data instanceof Blob) return data;
+  const view = ArrayBuffer.isView(data);
+  const buffer = view ? data.buffer : data;
+  if (shared(buffer)) throw new TypeError("What is sent must not be memory that is shared.");
+  if (!view && !(data instanceof ArrayBuffer)) return text(data);
+  if ((buffer as ArrayBuffer).resizable) throw new TypeError("What is sent must not be memory that can change its size.");
+  return data as ArrayBuffer | ArrayBufferView<ArrayBuffer>;
+}
+
+/** Whether `buffer` is memory shared between threads. It is asked of the memory itself: a page may have no name for its kind. */
+function shared(buffer: unknown): boolean {
+  try {
+    Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength")!.get!.call(buffer);
+    return false; // an ArrayBuffer
+  } catch {
+    // not an ArrayBuffer
+  }
+  try {
+    new DataView(buffer as ArrayBuffer);
+    return true;
+  } catch {
+    return false; // no memory at all
+  }
+}
+
 /** A value as the console would show it, more or less. */
 export function shown(value: unknown): string {
   if (typeof value === "string") return value;
@@ -150,10 +181,16 @@ export function installPage(win: PageWindow): void {
     #binaryType: unknown = "blob";
 
     constructor(url: string | URL, protocols: string | string[] = []) {
-      const to = boxSocket(url, win.location);
+      // An address must be given, whatever it is: undefined is the address "undefined", and none at all is refused.
+      if (arguments.length < 1) throw new TypeError("A WebSocket needs an address.");
+      // The address is made text once, and the browser's own is given the text.
+      const address = text(url);
+      const to = boxSocket(address, win.location);
       // Not the box's: the browser's own, which also reports a bad address as it always does.
-      if (!to) return new Native!(url, protocols) as unknown as PreviewWebSocket;
+      if (!to) return new Native!(address, protocols) as unknown as PreviewWebSocket;
       const list = offered(protocols);
+      // An address that leads somewhere has a fragment exactly when it has a "#".
+      if (address.includes("#")) throw new DOMException("The address of a WebSocket has no fragment.", "SyntaxError");
       if (list.some((p, i) => !TOKEN.test(p) || list.indexOf(p) !== i)) throw new DOMException("The subprotocols are not valid.", "SyntaxError");
       super();
       this.#url = to.href;
@@ -219,15 +256,19 @@ export function installPage(win: PageWindow): void {
       this.#binaryType = value;
     }
 
-    send(data: unknown): void {
+    send(given: unknown): void {
+      if (!(#state in this)) throw new TypeError("Illegal invocation");
+      // Something must be given, whatever it is: undefined is the text "undefined", and nothing at all is refused.
+      if (arguments.length < 1) throw new TypeError("send() needs something to send.");
+      // What is given is converted, and refused if it cannot be sent, before the socket's state is looked at.
+      const data = sendable(given);
       if (this.#state === 0) throw new DOMException("The WebSocket is still connecting.", "InvalidStateError");
       if (this.#state !== 1) return;
       let bytes: string | ArrayBuffer | Promise<ArrayBuffer>;
       if (typeof data === "string") bytes = data;
       else if (data instanceof Blob) bytes = data.arrayBuffer();
       else if (data instanceof ArrayBuffer) bytes = data.slice(0);
-      else if (ArrayBuffer.isView(data)) bytes = (data.buffer as ArrayBuffer).slice(data.byteOffset, data.byteOffset + data.byteLength);
-      else bytes = String(data);
+      else bytes = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
       // In order, also when a Blob has to be read first.
       this.#sends = this.#sends
         .then(() => bytes)

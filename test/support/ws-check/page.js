@@ -68,6 +68,39 @@ const browserScenarios = [
     },
   },
   {
+    name: "an address that is not the box's is refused as the browser's own refuses it, and is made text once",
+    expect: "same",
+    run: async (env) => {
+      const fails = (error) => () => {
+        throw error;
+      };
+      const out = [
+        `a fragment: ${tried(() => new env.WebSocket(env.elsewhere("/echo#part")))}`,
+        `an empty fragment: ${tried(() => new env.WebSocket(env.elsewhere("/echo#")))}`,
+        `a fragment, and subprotocols that cannot be made text: ${tried(() => new env.WebSocket(env.elsewhere("/echo#part"), { toString: fails(new RangeError("the subprotocols")) }))}`,
+        `a fragment, and a scheme that is none of a WebSocket's: ${tried(() => new env.WebSocket("ftp://localhost/#part"))}`,
+        `no address that can be read: ${tried(() => new env.WebSocket("ws://"))}`,
+      ];
+      let asked = 0;
+      const socket = new env.WebSocket({ toString: () => (asked++, env.elsewhere("/echo")) });
+      const w = watch(socket);
+      if (await w.opened()) socket.close(1000);
+      out.push(await w.done(), `the address was made text ${asked} time(s)`);
+      return out;
+    },
+  },
+  {
+    name: "undefined is an address like any other value: the one of that name beside the page",
+    expect: "same",
+    run: async (env) => {
+      const socket = new env.WebSocket(undefined);
+      const w = watch(socket);
+      w.note(`made: ${new URL(socket.url).pathname.split("/").pop()}`);
+      if (await w.opened()) socket.close(1000);
+      return w.done();
+    },
+  },
+  {
     name: "a class that extends WebSocket has its own methods at an address that is not the box's, too",
     expect: "fault",
     why: "the preview's WebSocket gives back one of the browser's own for such an address, and that one is not of the page's class: its methods are missing (socket.greet is not a function)",

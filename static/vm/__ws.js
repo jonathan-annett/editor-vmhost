@@ -94,6 +94,37 @@
     const x = Math.trunc(Math.min(Math.max(+code, 0), 65535));
     return Number.isNaN(x) ? 0 : x;
   }
+
+  /**
+   * What send() is given, as Web IDL takes it (a Blob, an ArrayBuffer, a view of one, or else text): text and bytes
+   * as they are, anything else made text. Memory that is shared between threads is refused, itself or under a view,
+   * and so is memory that can change its size.
+   */
+  function sendable(data) {
+    if (typeof data === "string" || data instanceof Blob) return data;
+    const view = ArrayBuffer.isView(data);
+    const buffer = view ? data.buffer : data;
+    if (shared(buffer)) throw new TypeError("What is sent must not be memory that is shared.");
+    if (!view && !(data instanceof ArrayBuffer)) return text(data);
+    if (buffer.resizable) throw new TypeError("What is sent must not be memory that can change its size.");
+    return data;
+  }
+
+  /** Whether `buffer` is memory shared between threads. It is asked of the memory itself: a page may have no name for its kind. */
+  function shared(buffer) {
+    try {
+      Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get.call(buffer);
+      return false; // an ArrayBuffer
+    } catch {
+      // not an ArrayBuffer
+    }
+    try {
+      new DataView(buffer);
+      return true;
+    } catch {
+      return false; // no memory at all
+    }
+  }
   /** The sockets that are not over, each with its goodbye for when the page goes away: a page cannot reach it. */
   const open = new Map();
 
@@ -133,10 +164,16 @@
     #binaryType = "blob";
 
     constructor(url, protocols = []) {
-      const to = target(url);
+      // An address must be given, whatever it is: undefined is the address "undefined", and none at all is refused.
+      if (arguments.length < 1) throw new TypeError("A WebSocket needs an address.");
+      // The address is made text once, and the browser's own is given the text.
+      const address = text(url);
+      const to = target(address);
       // Not the box's: the browser's own, which also reports a bad address as it always does.
-      if (!to) return new Native(url, protocols);
+      if (!to) return new Native(address, protocols);
       const list = offered(protocols);
+      // An address that leads somewhere has a fragment exactly when it has a "#".
+      if (address.includes("#")) throw new DOMException("The address of a WebSocket has no fragment.", "SyntaxError");
       if (list.some((p, i) => !TOKEN.test(p) || list.indexOf(p) !== i)) throw new DOMException("The subprotocols are not valid.", "SyntaxError");
       super();
       this.#url = to.href;
@@ -202,15 +239,19 @@
       this.#binaryType = value;
     }
 
-    send(data) {
+    send(given) {
+      if (!(#state in this)) throw new TypeError("Illegal invocation");
+      // Something must be given, whatever it is: undefined is the text "undefined", and nothing at all is refused.
+      if (arguments.length < 1) throw new TypeError("send() needs something to send.");
+      // What is given is converted, and refused if it cannot be sent, before the socket's state is looked at.
+      const data = sendable(given);
       if (this.#state === 0) throw new DOMException("The WebSocket is still connecting.", "InvalidStateError");
       if (this.#state !== 1) return;
       let bytes;
       if (typeof data === "string") bytes = data;
       else if (data instanceof Blob) bytes = data.arrayBuffer();
       else if (data instanceof ArrayBuffer) bytes = data.slice(0);
-      else if (ArrayBuffer.isView(data)) bytes = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
-      else bytes = String(data);
+      else bytes = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
       // In order, also when a Blob has to be read first.
       this.#sends = this.#sends
         .then(() => bytes)

@@ -17,10 +17,12 @@ passes at every release (`npm run release` refuses otherwise).
 **1. The script by itself** (`test/preview-ws-shim.test.ts`, in `npm test`). Both forms of
 the script, the module and the file as it is served, with the editor's end of each
 socket's port played by hand. How an address is taken (against the page's own, `http` for
-`ws`, which are the box's and which are left to the browser's own); what is asked of the
-editor, and that the editor takes it (`checkSocket`, `checkSocketUp`); the socket's
-properties, constants, `instanceof`, a class that extends it, a changed prototype; every
-kind of data given to `send()`; `close()` and its arguments; what the script does with
+`ws`, which are the box's and which are left to the browser's own, and what is refused: no
+address, one with a fragment); what is asked of the editor, and that the editor takes it
+(`checkSocket`, `checkSocketUp`); the socket's properties, constants, `instanceof`, a class
+that extends it, a changed prototype; every kind of data given to `send()`, and what it
+refuses in every state of the socket (nothing, what cannot be made text, memory that is
+shared or can change its size); `close()` and its arguments; what the script does with
 anything the other end of the port may say, also what the editor never says; a page with
 no service worker; a page that goes away; that no socket is kept once it is closed; and the
 console, as far as it could disturb a page.
@@ -87,7 +89,6 @@ the editor's side (`host.ts`, `websocket.ts`).
 | 7 | A frame from the server that breaks the protocol (reserved bits, an unknown kind, a masked frame, text that is not UTF-8, a close code that is never sent): the close event has the code the editor sent the server (1002, 1007) and the editor's own words as the reason | close 1006, no reason | the editor's side | yes |
 | 8 | A handler set by name (`onmessage = f`) that is replaced is called after listeners added since. A function that is both the handler and a listener is called once, and `onmessage = null` takes the listener off too | the handler keeps its place; the function is called twice; the listener stays | the script | yes |
 | 9 | `binaryType` keeps any value put there (`"nodebuffer"`), and then gives Blobs | ignores a value it does not know | the script | yes |
-| 10 | What a browser refuses and the script takes: an address with a fragment (dropped, and connected); no address at all (connects to `undefined` beside the page); `send()` with nothing (sends `"undefined"`); a view of shared memory given to `send()` (nothing sent, nothing thrown) | SyntaxError; TypeError; TypeError; TypeError | the script | yes |
 
 ## Differences that are meant
 
@@ -130,6 +131,9 @@ a page that goes away says goodbye with 1000, where a browser says 1001.
   constructor and to `close()` is converted as Web IDL says before it is judged, but for
   this: Chrome drops the fraction of a code (`close(2999.5)` is refused, `close(4999.5)`
   taken) where Web IDL rounds it, and the script does as Chrome.
+- A `SharedArrayBuffer` a page made by that name, in a browser: the check's pages are not
+  isolated and have none, so the shared memory they give `send()` is a WebAssembly
+  module's. Layer 1 holds both kinds.
 - A page kept for the back and forward buttons and shown again. The script says goodbye for
   its sockets at `pagehide` and does not tell the page: layer 1 holds that as it is.
 - A `WebSocket` made in a worker of the page, or in a frame the page made without an

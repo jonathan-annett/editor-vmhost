@@ -991,16 +991,52 @@ export const scenarios = [
   },
   {
     name: "an address with a fragment is refused",
-    expect: "fault",
-    why: "the preview's WebSocket drops the fragment and connects; a browser throws a SyntaxError (the WebSockets standard, and Chrome)",
+    expect: "same",
+    inNode: {
+      why: "Node's own WebSocket judges the address before it makes the subprotocols text",
+      own: [
+        "a fragment: DOMException: SyntaxError",
+        "an empty fragment: DOMException: SyntaxError",
+        "a fragment after a query: DOMException: SyntaxError",
+        "a fragment, with http for ws: DOMException: SyntaxError",
+        "a fragment, as a URL: DOMException: SyntaxError",
+        "a fragment, and a subprotocol that is not valid: DOMException: SyntaxError",
+        "a fragment, and subprotocols that cannot be made text: RangeError: RangeError",
+        [made("/echo?x=%23part"), opened, message("x"), closed(1000, "", true)],
+      ],
+    },
     run: async (env) => {
-      let socket;
-      const out = [`new WebSocket(".../echo#part"): ${tried(() => (socket = new env.WebSocket(env.at("/echo#part"))))}`];
-      if (socket) {
-        const w = watch(socket);
-        if (await w.opened()) socket.close(1000);
-        await w.closed();
+      const fails = (error) => () => {
+        throw error;
+      };
+      const out = [];
+      const cases = [
+        ["a fragment", env.at("/echo#part")],
+        ["an empty fragment", env.at("/echo#")],
+        ["a fragment after a query", env.at("/echo?x=1#part")],
+        ["a fragment, with http for ws", env.at("/echo#part").replace(/^ws/, "http")],
+        ["a fragment, as a URL", new URL(env.at("/echo#part"))],
+        ["a fragment, and a subprotocol that is not valid", env.at("/echo#part"), "not valid"],
+        // The subprotocols are made text before the address is judged.
+        ["a fragment, and subprotocols that cannot be made text", env.at("/echo#part"), { toString: fails(new RangeError("the subprotocols")) }],
+      ];
+      for (const [name, address, protocols] of cases) {
+        let socket;
+        out.push(`${name}: ${tried(() => (socket = protocols === undefined ? new env.WebSocket(address) : new env.WebSocket(address, protocols)))}`);
+        if (socket) {
+          const w = watch(socket);
+          if (await w.opened()) socket.close(1000);
+          await w.closed();
+        }
       }
+      // A "#" that is written as %23 is no fragment: it is part of the path.
+      out.push(
+        await session(env, "/echo?x=%23part", async (socket, w) => {
+          socket.send("x");
+          await w.messages(1);
+          socket.close(1000);
+        }),
+      );
       return out;
     },
   },
@@ -1146,12 +1182,18 @@ export const scenarios = [
   },
   {
     name: "a WebSocket cannot be made without an address, or without new",
-    expect: "fault",
-    why: 'the preview\'s WebSocket takes no address for the address "undefined" (of the page\'s own folder) and connects to it; a browser throws a TypeError',
+    expect: "same",
     run: async (env) => {
-      let socket;
-      const out = [`without new: ${tried(() => env.WebSocket(env.at("/echo")))}`, `without an address: ${tried(() => (socket = new env.WebSocket()))}`];
-      if (socket) {
+      const sockets = [];
+      const make = (fn) => tried(() => sockets.push(fn()));
+      const out = [
+        `without new: ${make(() => env.WebSocket(env.at("/echo")))}`,
+        `without an address: ${make(() => new env.WebSocket())}`,
+        `without new and without an address: ${make(() => env.WebSocket())}`,
+        `with a symbol for an address: ${make(() => new env.WebSocket(Symbol("an address")))}`,
+        `with a symbol for an address, and subprotocols: ${make(() => new env.WebSocket(Symbol("an address"), ["a"]))}`,
+      ];
+      for (const socket of sockets) {
         const w = watch(socket);
         if (await w.opened()) socket.close(1000);
         await w.closed();
@@ -1160,27 +1202,72 @@ export const scenarios = [
     },
   },
   {
-    name: "a view of memory that is shared between threads is refused",
-    expect: "fault",
-    why: "the preview's WebSocket takes it, and then cannot hand it to the editor: nothing is sent and nothing is thrown; a browser throws a TypeError",
-    inNode: { why: "Node's own WebSocket sends it, as text", own: [made("/tally"), opened, { note: "send: TypeError: TypeError" }, closed(4000, "", true)] },
+    name: "memory that is shared between threads is refused, itself and under a view, and so is memory that can change its size",
+    expect: "same",
+    inNode: {
+      why: "Node's own WebSocket sends them, the memory itself as text",
+      own: [
+        made("/tally"),
+        opened,
+        { note: "a view of shared memory: TypeError: TypeError" },
+        { note: "a DataView of shared memory: TypeError: TypeError" },
+        { note: "a view of no bytes of shared memory: TypeError: TypeError" },
+        { note: "shared memory itself: TypeError: TypeError" },
+        { note: "memory that can change its size: TypeError: TypeError" },
+        { note: "a view of memory that can change its size: TypeError: TypeError" },
+        { note: "after close(), a view of shared memory: TypeError: TypeError" },
+        closed(4000, "", true),
+      ],
+    },
     run: (env) =>
       session(env, "/tally", async (socket, w) => {
+        // A page that is not isolated has no SharedArrayBuffer to make one with; the memory of a WebAssembly module is one all the same.
         const shared = typeof SharedArrayBuffer === "function" ? new SharedArrayBuffer(8) : new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true }).buffer;
-        w.note(`send: ${tried(() => socket.send(new Uint8Array(shared, 0, 4)))}`);
+        const growing = new ArrayBuffer(8, { maxByteLength: 16 });
+        w.note(`a view of shared memory: ${tried(() => socket.send(new Uint8Array(shared, 0, 4)))}`);
+        w.note(`a DataView of shared memory: ${tried(() => socket.send(new DataView(shared, 0, 4)))}`);
+        w.note(`a view of no bytes of shared memory: ${tried(() => socket.send(new Uint8Array(shared, 0, 0)))}`);
+        w.note(`shared memory itself: ${tried(() => socket.send(shared))}`);
+        w.note(`memory that can change its size: ${tried(() => socket.send(growing))}`);
+        w.note(`a view of memory that can change its size: ${tried(() => socket.send(new Uint8Array(growing)))}`);
+        await turn();
+        socket.close(1000);
+        w.note(`after close(), a view of shared memory: ${tried(() => socket.send(new Uint8Array(shared, 0, 4)))}`);
+      }),
+  },
+  {
+    name: "send() cannot be called with nothing, and undefined is not nothing",
+    expect: "same",
+    run: (env) =>
+      session(env, "/tally", async (socket, w) => {
+        w.note(`send(): ${tried(() => socket.send())}`);
+        w.note(`send(undefined): ${tried(() => socket.send(undefined))}`);
+        w.note(`send(undefined, "more"): ${tried(() => socket.send(undefined, "more"))}`);
         await turn();
         socket.close(1000);
       }),
   },
   {
-    name: "send() cannot be called with nothing",
-    expect: "fault",
-    why: 'the preview\'s WebSocket sends the text "undefined"; a browser throws a TypeError',
-    run: (env) =>
-      session(env, "/tally", async (socket, w) => {
-        w.note(`send(): ${tried(() => socket.send())}`);
-        await turn();
+    name: "what send() is given is judged before the socket's state: while connecting, while closing and when closed",
+    expect: "same",
+    run: async (env) => {
+      const fails = (error) => () => {
+        throw error;
+      };
+      const socket = new env.WebSocket(env.at("/tally"));
+      const w = watch(socket);
+      const sends = (when) =>
+        w.note(
+          `${when}: send() ${tried(() => socket.send())}; a symbol ${tried(() => socket.send(Symbol("a")))}; what cannot be made text ${tried(() => socket.send({ toString: fails(new RangeError("the data")) }))}; text ${tried(() => socket.send("text"))}; on what is no socket ${tried(() => socket.send.call({}))}`,
+        );
+      sends("connecting");
+      if (await w.opened()) {
         socket.close(1000);
-      }),
+        sends("closing");
+        await w.closed();
+        sends("closed");
+      }
+      return w.done();
+    },
   },
 ];
