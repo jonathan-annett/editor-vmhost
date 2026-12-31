@@ -32,7 +32,7 @@
 // docs/linux-panel.md has the background and what was measured.
 
 import type { Fs, FsAttr, FsDirEntry, FsFile, FsOpenFlags, FsSetAttr, FsStatFs } from "unkernel/web";
-import { UNIX_META_FILE, isHiddenName } from "./hidden-names";
+import { UNIX_META_FILE, isHiddenName } from "./hidden-names.js";
 
 const SIDECAR_VERSION = 1;
 /** Chrome's temporary file while a writable stream is open. */

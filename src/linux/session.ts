@@ -31,12 +31,12 @@ import "@xterm/xterm/css/xterm.css";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import { ConsoleRouter, createKernel, decodeSnapshot, encodeSnapshot, type CreateKernelOptions, type Fs, type TtySessionSnapshot, type WorkerKernel } from "unkernel/web";
-import { unixFolder, type FolderChange, type UnixFolder } from "../fs/unix-folder";
-import { clipboardKey, osc52Text, PBCOPY_PATH, PBCOPY_SCRIPT } from "./clipboard";
-import { VMHOST_PATH, vmhostScript } from "../vmhost/guest";
-import type { VmHostListener } from "../vmhost/server";
-import { DEBIAN_IMAGE_PATH, DEBIAN_ROUTES, UNKERNEL_RELEASE } from "./release";
-import type { SuspendStore, SuspendedInfo } from "./suspend";
+import { unixFolder, type FolderChange, type UnixFolder } from "../fs/unix-folder.js";
+import { clipboardKey, osc52Text, PBCOPY_PATH, PBCOPY_SCRIPT } from "./clipboard.js";
+import { VMHOST_PATH, vmhostScript } from "../vmhost/guest.js";
+import type { VmHostListener } from "../vmhost/server.js";
+import { DEBIAN_IMAGE_PATH, DEBIAN_ROUTES, UNKERNEL_RELEASE } from "./release.js";
+import type { SuspendStore, SuspendedInfo } from "./suspend.js";
 
 /**
  * Guest memory in MiB. The kernel never gives memory back while it runs, so

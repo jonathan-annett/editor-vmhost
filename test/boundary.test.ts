@@ -43,7 +43,8 @@ function imports(file: string): { from: string; typeOnly: boolean }[] {
 }
 
 const resolved = (file: string, from: string) => {
-  const base = normalize(join(dirname(file), from.replace(/\?.*$/, "")));
+  // An import names the built file ("./x.js"), which here is "./x.ts".
+  const base = normalize(join(dirname(file), from.replace(/\?.*$/, "").replace(/\.js$/, "")));
   return [base, `${base}.ts`, join(base, "index.ts")].find((p) => existsSync(join(root, p))) ?? base;
 };
 

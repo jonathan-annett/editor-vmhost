@@ -3,7 +3,7 @@
 // to the host's channel, which is given: for unkernel, "kwbox vsock connect".
 // No imports of the editor's.
 
-import { VMHOST_PORT, VMHOST_VERSION } from "./protocol";
+import { VMHOST_PORT, VMHOST_VERSION } from "./protocol.js";
 
 /** Where the command is put in the box. */
 export const VMHOST_PATH = "/usr/local/bin/vmhost";
