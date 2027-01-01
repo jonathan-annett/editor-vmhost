@@ -198,6 +198,81 @@ try {
     await prompt();
   });
 
+  await step("a terminal is taken out of the tabs into a box of the page's own, fitted and typed into there, and put back; a suspend puts it back too", async () => {
+    const terminals = () => page.evaluate(() => window.__demo.session().terminals().map((t) => [t.id, t.active, t.apart, t.shown]));
+    // The terminals that can be seen, by where they are.
+    const seen = () => page.evaluate(() => [...document.querySelectorAll(".linux-tab-term")].filter((h) => h.getClientRects().length).map((h) => (h.closest("#apart") ? "apart" : h.closest("#terminal") ? "tabs" : "elsewhere")).sort());
+    // The size the shell of the active terminal was told, as "rows cols".
+    const size = async () => {
+      await page.evaluate(() => window.__demo.session().type("clear; stty size > /tmp/size; echo sized\n"));
+      await page.waitForFunction(() => /^sized$/m.test(window.__demo.session().screen()) && /⇒\s*$/.test(window.__demo.session().screen()), { timeout: 20_000 });
+      return (await guest("cat /tmp/size; rm /tmp/size")).out.split(" ").map(Number);
+    };
+    const [first] = (await terminals())[0];
+    const second = await page.evaluate(() => window.__demo.session().addTerminal());
+    await prompt();
+    const inTabs = await size();
+    assert.deepEqual(await seen(), ["tabs"]);
+
+    await page.evaluate((id) => window.__demo.undock(id), second);
+    assert.deepEqual(await terminals(), [[first, false, false, true], [second, true, true, true]]);
+    assert.deepEqual(await seen(), ["apart", "tabs"], "the terminal that was taken out and the tab that took its place are both to be seen");
+    // It is fitted to the box, which is smaller than the tabs' place, and its shell is told.
+    const box = await page.$eval("#apart", (el) => ({ width: el.clientWidth, height: el.clientHeight }));
+    const apart = await size();
+    assert.ok(apart[1] < inTabs[1] && apart[1] > 20, `${apart[1]} columns in a box of ${box.width}px, ${inTabs[1]} among the tabs`);
+    assert.ok(apart[0] >= 5 && apart[0] < 24, `${apart[0]} rows in a box of ${box.height}px`);
+    // The box is made wider: the terminal follows, and the one among the tabs is not touched.
+    await page.$eval("#apart", (el) => (el.style.width = "640px"));
+    await page.waitForFunction(() => true);
+    await sleep(300);
+    const wider = await size();
+    assert.ok(wider[1] > apart[1], `${wider[1]} columns after the box was made wider, ${apart[1]} before`);
+    // The other one is typed into by selecting it: both stay where they are.
+    await page.evaluate((id) => window.__demo.session().selectTerminal(id), first);
+    assert.deepEqual(await terminals(), [[first, true, false, true], [second, false, true, true]]);
+    assert.deepEqual(await seen(), ["apart", "tabs"]);
+    assert.deepEqual(await size(), inTabs, "the terminal among the tabs was given another size");
+    // A click in the one that is apart makes it the one that is typed into.
+    const at = await page.$eval("#apart", (el) => { const r = el.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; });
+    await page.mouse.click(at.x, at.y);
+    await page.waitForFunction((id) => window.__demo.session().terminals().find((t) => t.id === id).active, { timeout: 5000 }, second);
+    await page.evaluate(() => window.__demo.session().type("clear; echo typed-apart\n"));
+    await page.waitForFunction(() => /^typed-apart$/m.test(window.__demo.session().screen()), { timeout: 10_000 });
+    // It is in the box that the words are drawn.
+    await page.waitForFunction(() => /typed-apart/.test(document.querySelector("#apart .xterm-rows").textContent), { timeout: 5000 });
+    assert.equal(await page.$eval("#terminal", (el) => /typed-apart/.test(el.textContent)), false);
+
+    // Put back, it is a tab again, and the one shown.
+    await page.evaluate((id) => window.__demo.dock(id), second);
+    assert.deepEqual(await terminals(), [[first, false, false, false], [second, true, false, true]]);
+    assert.deepEqual(await seen(), ["tabs"]);
+    assert.equal(await page.$eval("#apart", (el) => el.children.length), 0);
+    assert.deepEqual(await size(), inTabs);
+
+    // The tab that is not shown can be taken out too; closing the one left among the tabs leaves the keyboard where it is.
+    await page.evaluate((id) => window.__demo.undock(id), first);
+    assert.deepEqual(await terminals(), [[first, true, true, true], [second, false, false, true]]);
+    const third = await page.evaluate(() => window.__demo.session().addTerminal());
+    await prompt();
+    await page.evaluate((id) => window.__demo.session().selectTerminal(id), first);
+    await page.evaluate((id) => window.__demo.session().closeTerminal(id), third);
+    assert.deepEqual(await terminals(), [[first, true, true, true], [second, false, false, true]]);
+    assert.deepEqual(await seen(), ["apart", "tabs"]);
+
+    // Suspended with one out: it is removed with the rest, and after a resume all are among the tabs.
+    await page.evaluate(() => window.__demo.suspend());
+    assert.equal(await page.$$eval(".linux-tab-term", (all) => all.length), 0, "a terminal was left in the page");
+    await page.evaluate(() => window.__demo.start());
+    await page.waitForFunction(() => window.__demo.session()?.resumed === true && /⇒\s*$/.test(window.__demo.session().screen()), { timeout: 90_000 });
+    const after = await terminals();
+    assert.deepEqual(after.map((t) => t.slice(1)), [[true, false, true], [false, false, false]]);
+    assert.deepEqual(await seen(), ["tabs"]);
+    await page.evaluate((id) => window.__demo.session().closeTerminal(id), after[1][0]);
+    assert.equal((await terminals()).length, 1);
+    await prompt();
+  });
+
   await step("it is stopped with its disk written out, and boots again with what was installed", async () => {
     await guest("echo on-the-disk > ~/disk.txt");
     await page.evaluate(() => window.__demo.stop());

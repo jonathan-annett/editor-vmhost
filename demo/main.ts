@@ -161,6 +161,9 @@ void list();
 Object.assign(window, {
   __demo: {
     start, stop, suspend, list, showPreview,
+    // A terminal out of the tabs, in a box of the page's own, and back among them.
+    undock: (id: number) => session?.undockTerminal(id, $("apart")),
+    dock: (id: number) => session?.dockTerminal(id),
     session: () => session,
     changes: () => changes,
     said: () => said,
