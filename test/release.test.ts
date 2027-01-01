@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 // @ts-expect-error a plain script, with no types
 import { CHECKS, INSTALL_SCRIPTS, installScriptProblems, surfaceProblem } from "../scripts/release.mjs";
 // @ts-expect-error a plain script, with no types
-import { KNOWN_SHAPE, shapeDifferences, shapeProblems, verdict } from "../scripts/ws-shim-check.mjs";
+import { KNOWN_SHAPE, shapeDifferences, shapeProblems, verdict, verdictElsewhere } from "../scripts/ws-shim-check.mjs";
 
 const read = (name: string) => JSON.parse(readFileSync(new URL(`../${name}`, import.meta.url), "utf8"));
 
@@ -58,6 +58,10 @@ describe("what a release must be", () => {
       expect(verdict({ ...known, racy: true, orElse: [2] }, [1], [2])).toBeNull();
       expect(verdict({ ...known, racy: true, orElse: [2] }, [1], [3])).toMatch(/neither/);
       expect(verdict({ ...same, racy: true }, [1], [2])).toMatch(/neither/);
+    });
+    it("fails on any difference at an address that is not the box's, whatever the scenario says of a socket of the box", () => {
+      expect(verdictElsewhere(["open"], ["open"])).toBeNull();
+      expect(verdictElsewhere(["open"], ["open", "error"])).toMatch(/did not do as the browser's own at an address that is not the box's/);
     });
     it("fails on a difference in the interface that is not listed, on one that changed, and on one that is gone", () => {
       const own = { "the prototype": { send: "a function", extra: "here" }, "a socket": {} };

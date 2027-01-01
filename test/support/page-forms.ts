@@ -43,25 +43,107 @@ export interface ShimClass {
   prototype: ShimSocket;
 }
 
-/** The browser's own WebSocket, as far as the page's script uses it: it only notes how it was made. */
-export class StandInNative {
-  constructor(
-    readonly url: unknown,
-    readonly protocols: unknown,
-  ) {}
-  send(): void {}
+/** What a stand-in for the browser's own socket was made with, what it says, and what was asked of it. */
+export interface StandInState {
+  /** The socket: the page's own object, for the browser makes it for the page's class. */
+  socket: WebSocket;
+  url: unknown;
+  protocols: unknown;
+  readyState: number;
+  bufferedAmount: number;
+  extensions: string;
+  protocol: string;
+  /** Every binaryType it was given, in order: the last is what it says. */
+  kinds: unknown[];
+  /** The handlers set by name, as they were given. */
+  on: Record<string, unknown>;
+  /** Every send() and close(), with exactly the arguments given. */
+  calls: { method: "send" | "close"; args: unknown[] }[];
+  /** What send() and close() throw, if anything. */
+  refuses: unknown;
+}
+const standIns = new WeakMap<object, StandInState>();
+
+/**
+ * The browser's own WebSocket, as far as the page's script uses it. Like a browser's, it is made for whatever
+ * class it is asked to be made for, keeps what it knows of a socket where no script reaches (`StandInNative.of`
+ * is a test's way there), and knows its own whatever their prototype: its attributes and methods are on its own
+ * prototype, and asked of anything else they throw. It connects to nothing: a test says what it says, and tells
+ * its events itself.
+ */
+export class StandInNative extends EventTarget {
+  static of(socket: object): StandInState {
+    const state = standIns.get(socket);
+    if (!state) throw new TypeError("Illegal invocation");
+    return state;
+  }
+  constructor(url: unknown, protocols: unknown) {
+    super();
+    standIns.set(this, { socket: this as unknown as WebSocket, url, protocols, readyState: 0, bufferedAmount: 0, extensions: "", protocol: "", kinds: ["blob"], on: { open: null, message: null, error: null, close: null }, calls: [], refuses: null });
+  }
+  get url(): unknown {
+    return StandInNative.of(this).url;
+  }
+  get readyState(): number {
+    return StandInNative.of(this).readyState;
+  }
+  get bufferedAmount(): number {
+    return StandInNative.of(this).bufferedAmount;
+  }
+  get extensions(): string {
+    return StandInNative.of(this).extensions;
+  }
+  get protocol(): string {
+    return StandInNative.of(this).protocol;
+  }
+  get binaryType(): unknown {
+    return StandInNative.of(this).kinds.at(-1);
+  }
+  set binaryType(value: unknown) {
+    StandInNative.of(this).kinds.push(value);
+  }
+  send(...args: unknown[]): void {
+    const state = StandInNative.of(this);
+    state.calls.push({ method: "send", args });
+    if (state.refuses) throw state.refuses;
+  }
+  close(...args: unknown[]): void {
+    const state = StandInNative.of(this);
+    state.calls.push({ method: "close", args });
+    if (state.refuses) throw state.refuses;
+  }
+}
+for (const type of ["open", "message", "error", "close"]) {
+  Object.defineProperty(StandInNative.prototype, `on${type}`, {
+    get(this: object) {
+      return StandInNative.of(this).on[type];
+    },
+    set(this: object, value: unknown) {
+      StandInNative.of(this).on[type] = value;
+    },
+    configurable: true,
+    enumerable: true,
+  });
 }
 
 /**
  * A page of the box with the script in it: its window as far as the script
  * uses it. `controller` is the page's service worker (null: none is in
  * charge of the page); without one named, what is posted to it is kept in
- * `posted`. `native` is the browser's own WebSocket.
+ * `posted`. `native` is the browser's own WebSocket; without one named it is
+ * a stand-in, and what each one the script had made knows is in `natives`.
  */
 export function page(install: PageForm, over: { at?: string; controller?: { postMessage(message: unknown, transfer: MessagePort[]): void } | null; native?: unknown } = {}) {
   const listeners = new Map<string, (event: never) => void>();
   const printed: { level: string; self: unknown; parts: unknown[] }[] = [];
   const posted: Posted[] = [];
+  const natives: StandInState[] = [];
+  class Own extends StandInNative {
+    constructor(url: unknown, protocols: unknown) {
+      super(url, protocols);
+      natives.push(StandInNative.of(this));
+    }
+  }
   const print = (level: string) =>
     function (this: unknown, ...parts: unknown[]) {
       printed.push({ level, self: this, parts });
@@ -73,10 +155,10 @@ export function page(install: PageForm, over: { at?: string; controller?: { post
     addEventListener: (type: string, listener: (event: never) => void) => void listeners.set(type, listener),
     location: new URL(over.at ?? "https://preview.example/vm/8000/app/"),
     navigator: { serviceWorker: controller ? { controller } : {} },
-    WebSocket: over.native ?? StandInNative,
+    WebSocket: over.native ?? Own,
   } as unknown as Omit<PageWindow, "WebSocket" | "console"> & { WebSocket: ShimClass; __previewLog: PageLogEntry[]; console: Record<string, (...parts: unknown[]) => unknown> };
   install(win as unknown as PageWindow);
-  return { win, listeners, printed, posted, WebSocket: win.WebSocket };
+  return { win, listeners, printed, posted, natives, WebSocket: win.WebSocket };
 }
 
 /** Everything that arrives on a port, and a way to wait for it. */

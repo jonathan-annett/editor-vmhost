@@ -9,8 +9,9 @@
 // told when it asks what the preview shows.
 //
 // Only addresses of the box are taken over: this preview's own host (the
-// page's port, or /vm/<port>/…) and localhost:<port>. Any other address gets
-// the browser's own WebSocket, as on any page.
+// page's port, or /vm/<port>/…) and localhost:<port>. Any other address is
+// the browser's to connect to, as on any page: the socket is one of the
+// browser's own, made for the page's class.
 
 (() => {
   if (window.__previewLog) return;
@@ -131,6 +132,16 @@
   const unlisten = EventTarget.prototype.removeEventListener;
   /** The sockets that are not over, each with its goodbye for when the page goes away: a page cannot reach it. */
   const open = new Map();
+  // The browser's own WebSocket as this script found it: a page has no name for it, so nothing a page changes is there.
+  const theirs = Native.prototype;
+  /**
+   * The sockets of the page's class that are the browser's own, for an address that is not the box's. Such a socket
+   * has the page's prototype and none of what this class keeps of a socket of the box: whatever is asked of it is
+   * asked of the browser's own attribute or method of that name, with the socket as it is and with exactly what
+   * the page gave. Its events are the browser's, told on the socket itself, and its handlers set by name are the
+   * browser's too. The browser closes it when the page goes away, and keeps it for as long as it would any other.
+   */
+  const browsers = new WeakSet();
 
   /** Where in the box `url` leads: { port, path, href }, or null if it is not the box's. */
   function target(url) {
@@ -155,10 +166,6 @@
   }
 
   class PreviewWebSocket extends EventTarget {
-    static [Symbol.hasInstance](x) {
-      return x instanceof Native || Function.prototype[Symbol.hasInstance].call(this, x);
-    }
-
     #port = null;
     #state = 0;
     #url = "";
@@ -180,8 +187,16 @@
       // The address is made text once, and the browser's own is given the text.
       const address = text(url);
       const to = target(address);
-      // Not the box's: the browser's own, which also reports a bad address as it always does.
-      if (!to) return new Native(address, protocols);
+      if (!to) {
+        // Not the box's: the browser makes its own socket, at once, for the class the page is making one of, as it
+        // does for a class that extends its WebSocket. What it refuses (a bad address, a fragment, subprotocols that
+        // are not valid, a page that may not connect there) it throws from here, as it always does.
+        const socket = Reflect.construct(Native, [address, protocols], new.target);
+        // Made for something that has no prototype to give, it has the browser's own, which to a page is this class's.
+        if (Object.getPrototypeOf(socket) === theirs) Object.setPrototypeOf(socket, PreviewWebSocket.prototype);
+        browsers.add(socket);
+        return socket;
+      }
       const list = offered(protocols);
       // An address that leads somewhere has a fragment exactly when it has a "#".
       if (address.includes("#")) throw new DOMException("The address of a WebSocket has no fragment.", "SyntaxError");
@@ -240,24 +255,28 @@
     }
 
     get url() {
-      return this.#url;
+      return browsers.has(this) ? Reflect.get(theirs, "url", this) : this.#url;
     }
     get readyState() {
-      return this.#state;
+      return browsers.has(this) ? Reflect.get(theirs, "readyState", this) : this.#state;
     }
     get protocol() {
-      return this.#protocol;
+      return browsers.has(this) ? Reflect.get(theirs, "protocol", this) : this.#protocol;
     }
     get extensions() {
-      return "";
+      return browsers.has(this) ? Reflect.get(theirs, "extensions", this) : "";
     }
     get bufferedAmount() {
-      return 0;
+      return browsers.has(this) ? Reflect.get(theirs, "bufferedAmount", this) : 0;
     }
     get binaryType() {
-      return this.#binaryType;
+      return browsers.has(this) ? Reflect.get(theirs, "binaryType", this) : this.#binaryType;
     }
     set binaryType(value) {
+      if (browsers.has(this)) {
+        Reflect.set(theirs, "binaryType", value, this);
+        return;
+      }
       if (!(#state in this)) throw new TypeError("Illegal invocation");
       // An attribute of an enumeration: the value is made text, and one that is neither of the two is ignored.
       const kind = text(value);
@@ -265,6 +284,7 @@
     }
 
     send(given) {
+      if (browsers.has(this)) return void Reflect.apply(theirs.send, this, arguments);
       if (!(#state in this)) throw new TypeError("Illegal invocation");
       // Something must be given, whatever it is: undefined is the text "undefined", and nothing at all is refused.
       if (arguments.length < 1) throw new TypeError("send() needs something to send.");
@@ -288,6 +308,7 @@
 
     // Neither argument is needed: close.length is 0, as the browser's own.
     close(code = undefined, reason = undefined) {
+      if (browsers.has(this)) return void Reflect.apply(theirs.close, this, arguments);
       if (!(#state in this)) throw new TypeError("Illegal invocation");
       // Both are converted before either is judged, the code first.
       const given = code === undefined ? undefined : clamped(code);
@@ -350,28 +371,32 @@
       } else if (was !== null && now === null) unlisten.call(this, type, this.#calls[type]);
     }
     get onopen() {
-      return this.#on.open;
+      return browsers.has(this) ? Reflect.get(theirs, "onopen", this) : this.#on.open;
     }
     set onopen(fn) {
-      this.#handler("open", fn);
+      if (browsers.has(this)) Reflect.set(theirs, "onopen", fn, this);
+      else this.#handler("open", fn);
     }
     get onmessage() {
-      return this.#on.message;
+      return browsers.has(this) ? Reflect.get(theirs, "onmessage", this) : this.#on.message;
     }
     set onmessage(fn) {
-      this.#handler("message", fn);
+      if (browsers.has(this)) Reflect.set(theirs, "onmessage", fn, this);
+      else this.#handler("message", fn);
     }
     get onerror() {
-      return this.#on.error;
+      return browsers.has(this) ? Reflect.get(theirs, "onerror", this) : this.#on.error;
     }
     set onerror(fn) {
-      this.#handler("error", fn);
+      if (browsers.has(this)) Reflect.set(theirs, "onerror", fn, this);
+      else this.#handler("error", fn);
     }
     get onclose() {
-      return this.#on.close;
+      return browsers.has(this) ? Reflect.get(theirs, "onclose", this) : this.#on.close;
     }
     set onclose(fn) {
-      this.#handler("close", fn);
+      if (browsers.has(this)) Reflect.set(theirs, "onclose", fn, this);
+      else this.#handler("close", fn);
     }
   }
 

@@ -7,6 +7,9 @@ replaces the page's `WebSocket` with one that hands the connection to the editor
 `MessagePort`, and the editor speaks real WebSocket to `localhost:<port>` inside the
 machine (`host.ts`, `websocket.ts`).
 
+Only addresses of the box are taken over. For any other address the browser itself connects,
+as on any page, and the socket is one of the browser's own (below).
+
 A page's code must not be able to tell. This is the record of how far that holds: what is
 tested, where the page's WebSocket differs from a browser's own, and how to run it. **A
 difference from the browser's own is either put right or listed here as known.** The suite
@@ -20,7 +23,9 @@ socket's port played by hand. How an address is taken (against the page's own, `
 `ws`, which are the box's and which are left to the browser's own, and what is refused: no
 address, one with a fragment); what is asked of the editor, and that the editor takes it
 (`checkSocket`, `checkSocketUp`); the socket's properties, constants, `instanceof`, a class
-that extends it, a changed prototype; what `binaryType` takes and what it ignores, in every
+that extends it, a changed prototype; a socket at an address that is not the box's: that it
+is the browser's own, of the page's class, and that whatever is asked of it is asked of the
+browser's own, with exactly what the page gave; what `binaryType` takes and what it ignores, in every
 state of the socket, and that bytes come as the kind it names when they are given to the page; every kind of data given to `send()`, and what it
 refuses in every state of the socket (nothing, what cannot be made text, memory that is
 shared or can change its size); `close()` and its arguments, and what it says to an editor's
@@ -42,7 +47,10 @@ the connection, and send frames that break the protocol). Every scenario of
 the same server, and what the page saw must be the same: the events in order with their
 fields, the socket's state at each, what was thrown. Node's own WebSocket is not a
 browser's in a few places; there the scenario says what a browser's gives (`inNode`), and
-layer 3 holds that against Chrome. Also here: the editor's `PreviewHost` with its bound on
+layer 3 holds that against Chrome. Every scenario is run once more with
+addresses that are not the box's, where the page's socket is Node's own, made for the page's
+class, and must give exactly what Node's own gives (but two scenarios that Node's own cannot
+hold, named in the test). Also here: the editor's `PreviewHost` with its bound on
 sockets, a socket closed while it is connecting in each order in which the editor's side can
 hear of it, a page that goes away, that no connection is left open at the server, and a script
 and an editor's side that are not of one version (below), among them the script of the
@@ -55,10 +63,13 @@ files and code all the way (the service worker puts the script into the page, th
 page passes the socket on, `PreviewHost` speaks it). The "box" is the same server as in
 layer 2; the editor's page reaches its port through a tunnel of the check's own. The same
 scenarios are run in both pages and compared, with a few more that only a browser can
-show (a handler that throws, an address that is not the box's, a class that extends
-`WebSocket` at such an address). The interface itself is compared property by property
-(the class, its prototype, a socket), and any difference that is not listed in the script
-(`KNOWN_SHAPE`) fails the check.
+show (a handler that throws, an address that is not the box's, classes that extend
+`WebSocket` and a changed prototype at such an address, a socket of another realm). Then
+every scenario of `test/support/ws-scenarios.mjs` is run in both pages once more, against the
+same server by a name that is not the box's: there all of them must come out the same,
+whatever they say of a socket of the box. The interface itself is compared property by
+property (the class, its prototype, and a socket, at an address of the box and at one that
+is not), and any difference that is not listed in the script (`KNOWN_SHAPE`) fails the check.
 
 A scenario says how the two stand (`expect`):
 
@@ -90,12 +101,12 @@ the editor's side (`host.ts`, `websocket.ts`).
 | | What a page sees | A browser's own | Where | Chrome |
 |---|---|---|---|---|
 | 1 | `send(x); close()` drops `x`: text, bytes, a Blob, several, also from the open handler. The page is told nothing | sends what was given to `send()` before its goodbye | the script | yes |
-| 2 | A class that extends `WebSocket`, used for an address that is not the box's, gets an object that is not of that class: its methods are missing. And any socket of the browser's own counts as `instanceof` such a class | an object of the page's class for any address | the script | yes |
 | 7 | A goodbye from the server with a code that RFC 6455 lets no server send, other than 1005, 1006 and 1015 (below 1000, 1004, 1016 to 2999, 5000 and above): error, then close 1006 | Chrome takes any code but 1005, 1006 and 1015, and tells a clean close with it | the editor's side (`validWireCode`) | yes |
 
 ## Differences that are meant
 
-Held as they are, by ordinary tests.
+Held as they are, by ordinary tests. All are of a socket of the box: none holds for a socket
+at an address that is not the box's.
 
 | What a page sees | Why |
 |---|---|
@@ -109,7 +120,6 @@ Held as they are, by ordinary tests.
 | `close(undefined, "why")` sends 1000 and the reason. Chrome throws InvalidAccessError | the standard does not say; Node's own does as the script |
 | `close()` with no code, in a preview whose editor's side is older than the script (an editor's tab that was open before an update): the server is told 1000, and the page's close event says 1000 | such an editor's side drops a socket whose goodbye has no code; the script says one only to an editor's side that said it takes it |
 | A socket whose port the editor's side lets go with no goodbye stays open and is told nothing | the editor always says goodbye first |
-| The class has a `Symbol.hasInstance` of its own, which a browser's has not | a socket of the browser's own, given for an address that is not the box's, is to be `instanceof WebSocket` too; fault 2 is what it does to a class that extends `WebSocket` |
 
 What only the server can see, and no page: the `Origin` it is told is the box's own
 (`http://localhost:<port>`), not the preview's; no cookies and no compression are offered;
@@ -120,6 +130,44 @@ answer (what a browser's own lets a server see of such a socket is not held here
 breaks the protocol is told so in the editor's goodbye (1002 or 1007, and the editor's
 words for what was wrong), where the page is told only an error and close 1006, as by a
 browser.
+
+## A socket at an address that is not the box's
+
+The script takes over only addresses of the box. For any other address the browser connects
+itself, under the page's origin and the page's content policy, as on any page: the script
+adds no reach, and the editor is asked for nothing.
+
+The socket a page gets is one of the browser's own, made by the browser for the class the
+page is making one of: the page's `WebSocket`, or a class of the page's that extends it. So
+it is of the page's class for any address, with that class's methods, fields and
+constructor, and what a page changes on `WebSocket.prototype` holds for it. It is made at
+once, by the browser's `WebSocket` as the script found it when it started, with the address
+(made text, once) and the subprotocols as the page gave them: what the browser refuses is
+thrown from the page's `new`, as the browser throws it, before anything of the page's class
+is made.
+
+The page's prototype stands where the browser's own would. Each attribute and method there
+(`url`, `readyState`, `bufferedAmount`, `extensions`, `protocol`, `binaryType`, `send`,
+`close`, the four handlers set by name) is, for such a socket, the browser's own of that
+name, asked of the socket as it is and with exactly what the page gave, as many arguments
+as it gave. The script converts nothing, judges nothing and keeps nothing of such a
+socket: its events are the browser's, told by the browser on the socket itself (and
+trusted), its handlers set by name are the browser's, and `bufferedAmount` and `extensions`
+are the real ones. Nothing in the tables above or below that is of a socket of the box holds
+for it. The browser closes it when the page goes away and keeps it for as long as it keeps
+any socket: it is not among the sockets the script says goodbye for, and the script holds
+nothing that would keep it.
+
+`instanceof` is the ordinary one, and the class has no `Symbol.hasInstance` of its own. A
+socket is of the class that made it and of the classes that class extends. A socket of the
+browser's own that was not made for the page's class is not `instanceof` the page's
+`WebSocket`: a page can only have such a one from another realm (a frame it made with no
+address, whose `WebSocket` is that frame's), and an object of another realm is none in a
+browser either. The script runs before anything of the page, so a page has none from before.
+
+The check in a browser holds every scenario for such a socket against Chrome's own, and
+finds no difference. What it cannot show is that a socket nothing refers to is collected, or
+kept while it is open and has listeners: that is the browser's, as for any of its sockets.
 
 ## When a close has an error before it
 
@@ -196,15 +244,15 @@ once. The suite is not run against it: it has the faults put right since.
 
 ## What cannot be matched
 
-- `isTrusted` is false on every event: an event a script makes is never trusted.
-- What a listener left waiting on a promise runs after the last listener of that event,
-  not before the next: a browser calls the listeners of its own events from outside any
-  script, and a script cannot.
+- `isTrusted` is false on every event of a socket of the box: an event a script makes is
+  never trusted.
+- What a listener of a socket of the box left waiting on a promise runs after the last
+  listener of that event, not before the next: a browser calls the listeners of its own
+  events from outside any script, and a script cannot.
 - The class as text (`Function.prototype.toString`) is not "native code", nor is any of its
   methods. What else the check compares of the class, its prototype and a socket is as
   Chrome's own (how every property is defined, the class's name, what a socket says it is,
-  what `for … in` shows and in which order), but for the class's `Symbol.hasInstance`, which
-  is meant.
+  what `for … in` shows and in which order).
 
 ## What this does not show
 
@@ -226,6 +274,15 @@ once. The suite is not run against it: it has the faults put right since.
   hold it only as far as Node's does as a browser's.
 - A page kept for the back and forward buttons and shown again. The script says goodbye for
   its sockets at `pagehide` and does not tell the page: layer 1 holds that as it is.
+- A socket at an address that is not the box's, in any browser but Chrome, and in Node only
+  with Node's prototype put behind the page's: Node's own `WebSocket` knows a socket of its
+  own by its prototype, where a browser knows it whatever its prototype, and would refuse
+  one made for the page's class.
+- A socket at such an address that is made for something with no prototype to give
+  (`Reflect.construct(WebSocket, [address], f)`, where `f.prototype` is no object). The
+  script gives it the page's `WebSocket.prototype` where the browser gave it its own, as
+  Web IDL has it, and layer 1 holds that. Chrome gives such an object `Object.prototype`,
+  and then the script changes nothing: the check holds that it is the same in both pages.
 - A `WebSocket` made in a worker of the page, or in a frame the page made without an
   address (`about:blank`, `srcdoc`): the script is put into pages only, so those have the
   browser's own, which does not reach the machine.

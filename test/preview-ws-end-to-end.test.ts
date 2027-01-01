@@ -87,14 +87,15 @@ const filled = (trace: unknown) => JSON.parse(JSON.stringify(trace).replaceAll("
 /** What a scenario gives on this WebSocket. */
 const run = (s: Scenario, WS: unknown) => s.run({ WebSocket: WS, at, nowhere: `ws://localhost:${dead}/` });
 
-/** What a browser's own WebSocket gives for a scenario: Node's own, or what the scenario says where Node's is not the measure. */
+/** What Node's own WebSocket gives for a scenario. */
 const own = new Map<string, Promise<unknown>>();
-function browsers(s: Scenario): Promise<unknown> {
-  if (s.inNode) return Promise.resolve(filled(s.inNode.own));
+function nodes(s: Scenario): Promise<unknown> {
   // (1) above: the class of the error event.
   if (!own.has(s.name)) own.set(s.name, run(s, WebSocket).then((trace) => JSON.parse(JSON.stringify(trace).replaceAll('"class":"ErrorEvent"', '"class":"Event"').replaceAll("[object ErrorEvent]", "[object Event]")) as unknown));
   return own.get(s.name)!;
 }
+/** What a browser's own WebSocket gives for a scenario: Node's own, or what the scenario says where Node's is not the measure. */
+const browsers = (s: Scenario): Promise<unknown> => (s.inNode ? Promise.resolve(filled(s.inNode.own)) : nodes(s));
 
 describe.skipIf(!canCompare).each(PAGE_FORMS)("a page's WebSocket against a real server, beside the browser's own (%s)", (_form, form) => {
   let editor: ReturnType<typeof editorFor>;
@@ -294,6 +295,60 @@ describe.skipIf(!canCompare).each(PAGE_FORMS)("a page's WebSocket against a real
     await vi.waitFor(() => expect(left()).toEqual([]), 5000);
     expect(editor.live.size).toBe(0);
   });
+});
+
+// A socket at an address that is not the box's: the browser itself connects, and the socket is the browser's own,
+// made for the page's class. Here the browser's own is Node's. Every scenario is run on the page's WebSocket with
+// such addresses and on Node's own against the same server, and the page must see exactly what Node's own gives,
+// also where Node's is not a browser's: that is Node's, and the script is to add nothing to it and take nothing
+// from it. The check in a browser does the same with Chrome's own.
+describe.skipIf(!canCompare).each(PAGE_FORMS)("a page's WebSocket at an address that is not the box's, beside the browser's own (%s)", (_form, form) => {
+  /**
+   * Node's own WebSocket, to which the other site's name is this machine (a test has no names of its own to look
+   * up), and which says the address it was asked for.
+   */
+  class Resolving extends WebSocket {
+    readonly #asked: string;
+    constructor(url: string, protocols?: string | string[]) {
+      super(url.replace("//other.example:", "//localhost:"), protocols);
+      this.#asked = url;
+    }
+    override get url(): string {
+      return this.#asked;
+    }
+  }
+  const asked: unknown[] = [];
+  /**
+   * The WebSocket of a page of the box, whose editor is never to be asked. A browser knows a socket of its own
+   * whatever its prototype; Node's own knows one by its prototype (`instanceof`), and refuses one made for another
+   * class. So Node's prototype is put behind the page's here, where nothing of it is reached: the page's has every
+   * attribute and method by name.
+   */
+  const pages = () => {
+    const WS = page(form, { at: `https://preview.example/vm/${server.port}/`, controller: { postMessage: (message) => void asked.push(message) }, native: Resolving }).WebSocket;
+    Object.setPrototypeOf(WS.prototype, WebSocket.prototype);
+    return WS;
+  };
+  /** What a scenario gives there, with the other site's name told as the server's own, so that the two can be compared. */
+  const elsewhere = async (s: Scenario) => {
+    const trace = await s.run({ WebSocket: pages(), at: (path) => `ws://other.example:${server.port}${path}`, nowhere: `ws://other.example:${dead}/` });
+    return JSON.parse(JSON.stringify(trace).replaceAll("//other.example:", "//localhost:").replaceAll('"class":"ErrorEvent"', '"class":"Event"').replaceAll("[object ErrorEvent]", "[object Event]")) as unknown;
+  };
+  /** Two scenarios cannot be held against Node's own here. The check in a browser holds both against Chrome's. */
+  const NOT_NODES = [
+    // Node's own tells the error and the close inside close(), so the listeners this scenario adds after it wait for ever.
+    "a socket closed while connecting is told from a task",
+    // The script makes the address text before the browser's own sees the subprotocols, which is a browser's order;
+    // Node's own goes through the subprotocols first. The scenario tells the order, and is the same in all else.
+    "subprotocols are converted before they are judged",
+  ];
+
+  for (const s of scenarios) {
+    if (NOT_NODES.some((name) => s.name.startsWith(name))) continue;
+    it(s.name, async () => expect(await elsewhere(s)).toEqual(await nodes(s)), 30_000);
+  }
+
+  it("asks the editor for nothing", () => expect(asked).toEqual([]));
 });
 
 describe.skipIf(!canCompare)("the editor's side of a page's WebSocket", () => {

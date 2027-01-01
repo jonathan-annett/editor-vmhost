@@ -23,6 +23,12 @@
 //            no longer do, so that the fault is taken off the list when it is put right;
 //   differs  they differ on purpose, or cannot be made equal: the check fails if they are equal.
 //
+// Then every scenario of test/support/ws-scenarios.mjs is run in both once
+// more, against the same server by a name that is not the box's. The
+// browser itself connects there, and the page's socket is the browser's
+// own, made for the page's class: every scenario must come out the same,
+// whatever it says of a socket of the box.
+//
 // It also compares the WebSocket interface itself, property by property, and
 // fails on any difference that is not listed below (KNOWN_SHAPE).
 //
@@ -54,11 +60,8 @@ const support = join(root, "test/support");
  * what a socket does; docs/ws-shim-proof.md says which matter.
  */
 export const KNOWN_SHAPE = {
-  "the class": {
-    // How it counts the browser's own sockets, which it gives for an address that is not the box's, as its own.
-    "Symbol(Symbol.hasInstance)": [undefined, "function of 1, writable, not enumerable, configurable"],
-  },
-  // Nothing: attributes, constants and methods are as the browser's own, and a socket has nothing of its own.
+  // Nothing: the class, its attributes, constants and methods are as the browser's own, and a socket has nothing of its own.
+  "the class": {},
   "the prototype": {},
   "a socket": {},
   "in general": {
@@ -107,6 +110,15 @@ export function verdict(scenario, own, preview) {
   if (scenario.expect === "same") return equal ? null : "the preview's WebSocket did not do as the browser's own";
   if (scenario.expect === "fault") return equal ? "a known fault is no longer there: change the scenario's `expect` to \"same\", and take it off the list in docs/ws-shim-proof.md" : null;
   return equal ? "a difference that is meant, or cannot be helped, is no longer there: change the scenario's `expect`" : null;
+}
+
+/**
+ * How a scenario's two traces stand when its addresses are not the box's: null if as expected, or what is wrong.
+ * There the page's socket is the browser's own and nothing of the editor is in it: no fault and no difference
+ * holds, whatever the scenario says of a socket of the box.
+ */
+export function verdictElsewhere(own, preview) {
+  return isDeepStrictEqual(own, preview) ? null : "the preview's WebSocket did not do as the browser's own at an address that is not the box's";
 }
 
 const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8" };
@@ -293,15 +305,36 @@ async function main() {
       });
     }
 
-    if (!only) {
-      await step("the interface is the browser's own to a script that examines it, but for the differences that are known", async () => {
-        const own = await ownPage.evaluate((a) => window.__ws.reflect(a), `ws://localhost:${box.port}/close?code=1000`);
-        const preview = await previewPage.evaluate((a) => window.__ws.reflect(a), `ws://localhost:${box.port}/close?code=1000`);
-        traces["the interface"] = { own, preview };
-        const wrong = shapeProblems(shapeDifferences(own, preview));
-        if (wrong.length) throw new Error(wrong.join("\n"));
-        return `${Object.values(KNOWN_SHAPE).reduce((n, p) => n + Object.keys(p).length, 0)} known differences`;
+    // Once more, with every address one that is not the box's: the browser connects, and the page's socket is its own.
+    let there = 0;
+    for (const scenario of list) {
+      if (!scenario.shared) continue;
+      const name = `at an address that is not the box's: ${scenario.name}`;
+      if (only && !name.includes(only)) continue;
+      await step(name, async () => {
+        const began = Date.now();
+        const run = (page, who) => within(60_000, `${who}`, page.evaluate((n, port, d) => window.__ws.runElsewhere(n, port, d), scenario.name, box.port, dead));
+        const own = await run(ownPage, "the browser's own");
+        const preview = await run(previewPage, "the preview's");
+        traces[name] = { own, preview };
+        const wrong = verdictElsewhere(own, preview);
+        if (wrong) throw new Error(`${wrong}\n  the browser's own: ${JSON.stringify(own).slice(0, 1200)}\n  the preview's:     ${JSON.stringify(preview).slice(0, 1200)}`);
+        there++;
+        return Date.now() - began > 2000 ? `${((Date.now() - began) / 1000).toFixed(1)} s` : "";
       });
+    }
+
+    if (!only) {
+      for (const [where, host] of [["the box's", "localhost"], ["not the box's", "elsewhere.localhost"]]) {
+        await step(`the interface is the browser's own to a script that examines it, but for the differences that are known: the class, its prototype, and a socket at an address that is ${where}`, async () => {
+          const own = await ownPage.evaluate((a) => window.__ws.reflect(a), `ws://${host}:${box.port}/close?code=1000`);
+          const preview = await previewPage.evaluate((a) => window.__ws.reflect(a), `ws://${host}:${box.port}/close?code=1000`);
+          traces[`the interface, with a socket at an address that is ${where}`] = { own, preview };
+          const wrong = shapeProblems(shapeDifferences(own, preview));
+          if (wrong.length) throw new Error(wrong.join("\n"));
+          return `${Object.values(KNOWN_SHAPE).reduce((n, p) => n + Object.keys(p).length, 0)} known differences`;
+        });
+      }
 
       await step("a worker of the page, and a frame it made with no address, have the browser's own WebSocket: the script is put into pages only", async () => {
         assert.deepEqual(await previewPage.evaluate(() => window.__ws.elsewhere()), { "in the page": "the preview's", "in a worker": "the browser's own", "in a frame with no address": "the browser's own" });
@@ -334,6 +367,7 @@ async function main() {
     }
     if (process.env.TRACES) writeFileSync(process.env.TRACES, JSON.stringify(traces, null, 1));
     console.log(`\n${counts.same} scenarios as the browser's own, ${counts.fault} known faults, ${counts.differs} known differences, ${counts.racy} that depend on timing.`);
+    console.log(`At an address that is not the box's: ${there} scenarios as the browser's own.`);
   } finally {
     await browser?.close();
     await web?.close();

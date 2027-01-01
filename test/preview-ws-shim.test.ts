@@ -140,32 +140,50 @@ describe.each(PAGE_FORMS)("the page's WebSocket (%s)", (_form, form) => {
         expect(socket.readyState).toBe(0);
       }
     });
-    it("leaves every other address to the browser's own WebSocket, given as the page gave it", () => {
+    it("has the browser's own WebSocket connect to every other address, given as the page gave it, and asks the editor for nothing", () => {
       const p = pageAt();
       const given = ["wss://example.com/x", "ws://preview.example:81/x", "wss://localhost.example/", "ws://192.168.1.2:3000/", "ws://0.0.0.0:3000/", "ftp://localhost/", "blob:x", "ws://", "ws://localhost:99999/", "http://[bad"];
       for (const url of given) {
         const protocols = ["a", "b"];
-        const other = new p.WebSocket(url, protocols) as unknown as StandInNative;
-        expect(other, url).toBeInstanceOf(StandInNative);
-        expect(other.url, url).toBe(url);
-        expect(other.protocols, url).toBe(protocols);
+        const socket = new p.WebSocket(url, protocols);
+        const inner = p.natives.at(-1)!;
+        // The page has the socket the browser made, and it is of the page's class.
+        expect([inner.socket === socket, socket instanceof p.WebSocket, Object.getPrototypeOf(socket) === p.WebSocket.prototype], url).toEqual([true, true, true]);
+        expect(inner.url, url).toBe(url);
+        expect(inner.protocols, url).toBe(protocols);
+        // The stand-in says the address as it was given; a browser's own says it in full, and that is what the page reads.
+        expect(socket.url, url).toBe(url);
       }
+      // One of the browser's own for each.
+      expect(p.natives.length).toBe(given.length);
       // Without subprotocols the browser's own is given an empty list, which is the same to it.
-      expect((new p.WebSocket("wss://example.com/") as unknown as StandInNative).protocols).toEqual([]);
+      new p.WebSocket("wss://example.com/");
+      expect(p.natives.at(-1)!.protocols).toEqual([]);
       expect(p.posted).toEqual([]);
       // A page of the preview's host that is no page of the box has no port of its own.
       const elsewhere = pageAt("https://preview.example/other/page");
-      expect(new elsewhere.WebSocket("/ws")).toBeInstanceOf(StandInNative);
+      new elsewhere.WebSocket("/ws");
+      expect(elsewhere.natives.map((n) => n.url)).toEqual(["/ws"]);
+      expect(elsewhere.posted).toEqual([]);
       expect(socketOf(elsewhere, "/vm/8000/ws").message.socket).toMatchObject({ port: 8000, path: "/ws" });
     });
-    it("lets what the browser's own WebSocket throws come to the page", () => {
+    it("lets what the browser's own WebSocket throws come to the page as it is, before anything of the page's class is made", () => {
+      const refusal = new DOMException("The URL 'ftp://localhost/' is invalid.", "SyntaxError");
       class Refusing {
         constructor() {
-          throw new DOMException("The URL 'ftp://localhost/' is invalid.", "SyntaxError");
+          throw refusal;
         }
       }
       const p = page(form, { native: Refusing });
-      expect(thrown(() => new p.WebSocket("ftp://localhost/"))?.name).toBe("SyntaxError");
+      expect(thrown(() => new p.WebSocket("ftp://localhost/"))).toBe(refusal);
+      // A page's class that extends it is not begun: a field of its own is never set.
+      const begun: string[] = [];
+      class Chat extends p.WebSocket {
+        room = begun.push("a field of the page's class");
+      }
+      expect(thrown(() => new Chat("ftp://localhost/"))).toBe(refusal);
+      expect(begun).toEqual([]);
+      expect(p.posted).toEqual([]);
     });
     it("cannot be called without new", () => {
       const p = pageAt();
@@ -213,21 +231,20 @@ describe.each(PAGE_FORMS)("the page's WebSocket (%s)", (_form, form) => {
     });
     it("leaves an address with a fragment that is not the box's to the browser's own, which refuses it", () => {
       const p = pageAt();
-      for (const url of ["wss://example.com/x#part", "ftp://localhost/#part", "ws://preview.example:81/x#"]) {
-        const other = new p.WebSocket(url) as unknown as StandInNative;
-        expect(other, url).toBeInstanceOf(StandInNative);
-        expect(other.url, url).toBe(url);
-      }
+      const given = ["wss://example.com/x#part", "ftp://localhost/#part", "ws://preview.example:81/x#"];
+      for (const url of given) new p.WebSocket(url);
+      // The script refuses none of them itself: each is given to the browser's own as it is.
+      expect(p.natives.map((n) => n.url)).toEqual(given);
       expect(p.posted).toEqual([]);
     });
     it("makes the address text once, and gives the browser's own the text", () => {
       const p = pageAt();
       let asked = 0;
       const elsewhere = { toString: () => (asked++, "wss://example.com/x") };
-      const other = new p.WebSocket(elsewhere, ["a"]) as unknown as StandInNative;
-      expect(other).toBeInstanceOf(StandInNative);
-      expect([asked, other.url]).toEqual([1, "wss://example.com/x"]);
-      expect((new p.WebSocket(new URL("wss://example.com/y")) as unknown as StandInNative).url).toBe("wss://example.com/y");
+      new p.WebSocket(elsewhere, ["a"]);
+      expect([asked, p.natives.at(-1)!.url]).toEqual([1, "wss://example.com/x"]);
+      new p.WebSocket(new URL("wss://example.com/y"));
+      expect(p.natives.at(-1)!.url).toBe("wss://example.com/y");
       asked = 0;
       const { socket } = socketOf(p, { toString: () => (asked++, "/ws") });
       expect([asked, socket.url]).toEqual([1, "wss://preview.example/ws"]);
@@ -319,7 +336,8 @@ describe.each(PAGE_FORMS)("the page's WebSocket (%s)", (_form, form) => {
       const generator = (function* () {
         yield "a";
       })();
-      expect((new p.WebSocket("wss://example.com/", generator as never) as unknown as StandInNative).protocols).toBe(generator);
+      new p.WebSocket("wss://example.com/", generator as never);
+      expect(p.natives.at(-1)!.protocols).toBe(generator);
     });
     it("refuses subprotocols that are not valid with a SyntaxError, before anything is asked of the editor", () => {
       const p = pageAt();
@@ -331,7 +349,8 @@ describe.each(PAGE_FORMS)("the page's WebSocket (%s)", (_form, form) => {
       expect(p.posted).toEqual([]);
       expect(kept(p)).toEqual([]);
       // The address is looked at first: for one that is not the box's, the browser's own says what is wrong.
-      expect(new p.WebSocket("wss://example.com/", ["a", "a"])).toBeInstanceOf(StandInNative);
+      new p.WebSocket("wss://example.com/", ["a", "a"]);
+      expect(p.natives.at(-1)!.protocols).toEqual(["a", "a"]);
     });
     it("asks for more than the editor takes where a browser has no bound, and such a socket is then refused by the editor", () => {
       const p = pageAt();
@@ -374,18 +393,23 @@ describe.each(PAGE_FORMS)("the page's WebSocket (%s)", (_form, form) => {
       const { socket } = socketOf(p);
       for (const where of [p.WebSocket, p.WebSocket.prototype, socket]) expect([where.CONNECTING, where.OPEN, where.CLOSING, where.CLOSED]).toEqual([0, 1, 2, 3]);
     });
-    it("is a WebSocket and an EventTarget to instanceof, as is one of the browser's own, and nothing else is", () => {
+    it("is a WebSocket and an EventTarget to instanceof, whatever its address, and nothing else is", () => {
       const p = pageAt();
       const { socket } = socketOf(p);
       const WS = p.WebSocket;
       expect([socket instanceof WS, socket instanceof EventTarget, socket.constructor === WS, Object.getPrototypeOf(socket) === WS.prototype]).toEqual([true, true, true, true]);
-      expect(new WS("wss://example.com/") instanceof WS).toBe(true);
-      expect(new StandInNative("", []) instanceof WS).toBe(true);
+      const other = new WS("wss://example.com/");
+      expect([other instanceof WS, other instanceof EventTarget, other.constructor === WS, Object.getPrototypeOf(other) === WS.prototype]).toEqual([true, true, true, true]);
+      // The class has the instanceof of any class: it has none of its own.
+      expect(Object.hasOwn(WS, Symbol.hasInstance)).toBe(false);
+      // A socket of the browser's own that was not made for the page's class is none of the page's, as an object of
+      // another realm is none in a browser: a page can only have one from elsewhere (a frame).
+      expect(new StandInNative("", []) instanceof WS).toBe(false);
       for (const other of [{}, null, undefined, 5, "ws", new EventTarget(), WS, WS.prototype, Object.create(null)]) expect((other as unknown) instanceof WS).toBe(false);
       // Something made from its prototype counts, as with any class.
       expect(Object.create(WS.prototype) instanceof WS).toBe(true);
-      // One of the page's is not one of the browser's own: a page has no name for that class any more.
-      expect(socket instanceof StandInNative).toBe(false);
+      // One of the page's is not of the browser's own class, whatever its address: a page has no name for that class any more.
+      expect([socket instanceof StandInNative, (other as unknown) instanceof StandInNative]).toEqual([false, false]);
     });
     it("can be extended, and what a page changes on its prototype holds for every socket of the box", async () => {
       const p = pageAt();
@@ -417,12 +441,9 @@ describe.each(PAGE_FORMS)("the page's WebSocket (%s)", (_form, form) => {
       expect(await got.until(1)).toEqual([{ type: "send", data: "hello" }]);
       expect(sent).toEqual(["hello"]);
     });
-    // A page's class that extends WebSocket, used for an address that is not the box's: the script gives back one of
-    // the browser's own in place of the page's object, so it is not of the page's class and has none of its methods
-    // (socket.greet is not a function). A browser's own gives an object of the page's class for any address. It
-    // breaks a library that extends WebSocket (wrappers that add reconnecting or a protocol of their own) when the
-    // page uses it for another site. Seen in Chrome too (npm run check:ws).
-    fault("gives a class that extends it an object of that class for an address that is not the box's, too", () => {
+    // A library that extends WebSocket (wrappers that add reconnecting or a protocol of their own) is used for
+    // other sites too: what it makes is of its class for any address.
+    it("gives a class that extends it an object of that class for an address that is not the box's, too", () => {
       const p = pageAt();
       class Chat extends p.WebSocket {
         greet(): string {
@@ -432,9 +453,8 @@ describe.each(PAGE_FORMS)("the page's WebSocket (%s)", (_form, form) => {
       const socket = new Chat("wss://example.com/chat");
       expect([typeof socket.greet, Object.getPrototypeOf(socket) === Chat.prototype]).toEqual(["function", true]);
     });
-    // The same class's own `instanceof` is the script's (it is inherited): any socket of the browser's own counts as
-    // one of the page's class, whether that class made it or not. In a browser only what the class made does.
-    fault("does not count a socket of the browser's own as one of a page's class that extends it", () => {
+    // Only what the class made is of the class.
+    it("does not count a socket of the browser's own as one of a page's class that extends it", () => {
       const p = pageAt();
       class Chat extends p.WebSocket {}
       expect(new StandInNative("", []) instanceof Chat).toBe(false);
@@ -645,8 +665,284 @@ describe.each(PAGE_FORMS)("the page's WebSocket (%s)", (_form, form) => {
       const p = pageAt();
       const { socket } = socketOf(p);
       expect(Reflect.ownKeys(p.WebSocket.prototype).filter((name) => !["constructor", "url", "readyState", "bufferedAmount", "extensions", "protocol", "binaryType", "onopen", "onmessage", "onerror", "onclose", "send", "close", "CONNECTING", "OPEN", "CLOSING", "CLOSED", Symbol.toStringTag].includes(name))).toEqual([]);
-      expect(Reflect.ownKeys(p.WebSocket).filter((name) => !["length", "name", "prototype", "CONNECTING", "OPEN", "CLOSING", "CLOSED", Symbol.hasInstance].includes(name))).toEqual([]);
+      expect(Reflect.ownKeys(p.WebSocket).filter((name) => !(["length", "name", "prototype", "CONNECTING", "OPEN", "CLOSING", "CLOSED"] as (string | symbol)[]).includes(name))).toEqual([]);
       expect("_leave" in socket).toBe(false);
+    });
+  });
+
+  // For an address that is not the box's the browser itself connects, as on any page: the socket is one of the
+  // browser's own, made for the page's class, and whatever is asked of it is asked of the browser's own attribute
+  // or method. The stand-in here says what was asked of it; a real one is in preview-ws-end-to-end.test.ts (Node's
+  // own) and in the check in a browser (Chrome's).
+  describe("a socket at an address that is not the box's", () => {
+    const ELSEWHERE = "wss://other.example/chat";
+    /** Such a socket, with what the browser's own knows of it. */
+    function otherOf(p: ReturnType<typeof pageAt>, WS: new (url: string, protocols?: string[]) => WebSocket = p.WebSocket, protocols?: string[]) {
+      const socket = protocols ? new WS(ELSEWHERE, protocols) : new WS(ELSEWHERE);
+      return { socket, own: p.natives.at(-1)! };
+    }
+    it("is the socket the browser made, of the page's class, with nothing of its own that a page can see", () => {
+      const p = pageAt();
+      const { socket, own } = otherOf(p);
+      expect([own.socket === socket, socket instanceof p.WebSocket, socket.constructor === p.WebSocket, Object.getPrototypeOf(socket) === p.WebSocket.prototype, Object.prototype.toString.call(socket)]).toEqual([true, true, true, true, "[object WebSocket]"]);
+      expect(Object.getOwnPropertyNames(socket)).toEqual([]);
+      expect(p.posted).toEqual([]);
+    });
+    it("says what the browser's own says, whenever it is asked, and none of it can be set but binaryType", () => {
+      const p = pageAt();
+      const { socket, own } = otherOf(p);
+      const said = () => [socket.url, socket.readyState, socket.protocol, socket.extensions, socket.bufferedAmount, socket.binaryType];
+      expect(said()).toEqual([ELSEWHERE, 0, "", "", 0, "blob"]);
+      Object.assign(own, { readyState: 1, protocol: "chat", extensions: "permessage-deflate", bufferedAmount: 42 });
+      expect(said()).toEqual([ELSEWHERE, 1, "chat", "permessage-deflate", 42, "blob"]);
+      const s = socket as unknown as Record<string, unknown>;
+      for (const name of ["url", "readyState", "protocol", "extensions", "bufferedAmount"]) {
+        const before = s[name];
+        expect(thrown(() => (s[name] = "changed")), name).toBeInstanceOf(TypeError);
+        expect(s[name], name).toBe(before);
+      }
+      // The browser's own was only asked: nothing was set on it.
+      expect([own.kinds, own.on]).toEqual([["blob"], { open: null, message: null, error: null, close: null }]);
+    });
+    it("gives binaryType to the browser's own as the page set it, which takes or ignores it, and says what that one says", () => {
+      const p = pageAt();
+      const { socket, own } = otherOf(p);
+      const odd = { toString: () => "arraybuffer" };
+      socket.binaryType = "arraybuffer";
+      (socket as { binaryType: unknown }).binaryType = odd;
+      (socket as { binaryType: unknown }).binaryType = "nodebuffer";
+      // The stand-in takes anything; a browser's own would have ignored the last.
+      expect(own.kinds).toEqual(["blob", "arraybuffer", odd, "nodebuffer"]);
+      expect(socket.binaryType).toBe("nodebuffer");
+      // The accessor asked of something that is no socket throws, as a browser's.
+      const { get, set } = Object.getOwnPropertyDescriptor(p.WebSocket.prototype, "binaryType")!;
+      for (const none of [{}, Object.create(p.WebSocket.prototype), new EventTarget()]) {
+        expect(thrown(() => get!.call(none))).toBeInstanceOf(TypeError);
+        expect(thrown(() => set!.call(none, "blob"))).toBeInstanceOf(TypeError);
+      }
+      expect(own.kinds.length).toBe(4);
+    });
+    it("calls the browser's own send() and close() with exactly what the page gave, and as much", () => {
+      const p = pageAt();
+      const { socket, own } = otherOf(p);
+      const bytes = new Uint8Array([1, 2, 3]);
+      const blob = new Blob(["x"]);
+      const odd = { toString: () => "text" };
+      const call = (name: "send" | "close", ...args: unknown[]) => (socket[name] as (...args: unknown[]) => unknown)(...args);
+      expect(call("send", "text")).toBeUndefined();
+      call("send", bytes);
+      call("send", blob);
+      call("send", odd, "more than it takes");
+      call("send", undefined);
+      // Nothing at all is not undefined: the browser's own refuses the one and sends the other.
+      call("send");
+      expect(call("close")).toBeUndefined();
+      call("close", undefined);
+      call("close", undefined, "why");
+      call("close", 3000);
+      call("close", "3000", odd, "more");
+      expect(own.calls).toEqual([
+        { method: "send", args: ["text"] },
+        { method: "send", args: [bytes] },
+        { method: "send", args: [blob] },
+        { method: "send", args: [odd, "more than it takes"] },
+        { method: "send", args: [undefined] },
+        { method: "send", args: [] },
+        { method: "close", args: [] },
+        { method: "close", args: [undefined] },
+        { method: "close", args: [undefined, "why"] },
+        { method: "close", args: [3000] },
+        { method: "close", args: ["3000", odd, "more"] },
+      ]);
+      // Given as they are: the same objects, not copies, and nothing made text by the script.
+      expect([own.calls[1]!.args[0] === bytes, own.calls[2]!.args[0] === blob, own.calls[3]!.args[0] === odd]).toEqual([true, true, true]);
+      expect(p.posted).toEqual([]);
+    });
+    it("throws what the browser's own send() and close() throw, the error itself, and judges nothing by itself", () => {
+      const p = pageAt();
+      const { socket, own } = otherOf(p);
+      // The script would refuse each of these for a socket of the box; here the browser's own is asked.
+      const shared = new SharedArrayBuffer(4);
+      socket.send(shared as never);
+      socket.close(5);
+      socket.close(1000, "x".repeat(200));
+      expect(own.calls.map((c) => c.args[0])).toEqual([shared, 5, 1000]);
+      own.refuses = new DOMException("Still in CONNECTING state.", "InvalidStateError");
+      expect(thrown(() => socket.send("x"))).toBe(own.refuses);
+      expect(thrown(() => socket.close(999))).toBe(own.refuses);
+      // Called on something that is no socket they throw, and the browser's own is not asked.
+      own.refuses = null;
+      const asked = own.calls.length;
+      for (const none of [{}, Object.create(p.WebSocket.prototype), new EventTarget()]) {
+        expect(thrown(() => p.WebSocket.prototype.send.call(none as WebSocket, "x"))).toBeInstanceOf(TypeError);
+        expect(thrown(() => p.WebSocket.prototype.close.call(none as WebSocket))).toBeInstanceOf(TypeError);
+      }
+      expect(own.calls.length).toBe(asked);
+    });
+    it("has the browser's own handlers set by name, given and said as they are", () => {
+      const p = pageAt();
+      const { socket, own } = otherOf(p);
+      const handler = (): void => {};
+      const odd = { handleEvent: handler };
+      expect([socket.onopen, socket.onmessage, socket.onerror, socket.onclose]).toEqual([null, null, null, null]);
+      socket.onopen = handler;
+      socket.onmessage = handler;
+      socket.onerror = odd as never;
+      socket.onclose = 5 as never;
+      // What a handler may be is the browser's to say: the stand-in keeps anything.
+      expect(own.on).toEqual({ open: handler, message: handler, error: odd, close: 5 });
+      expect([socket.onopen, socket.onmessage, socket.onerror, socket.onclose]).toEqual([handler, handler, odd, 5]);
+      socket.onopen = null;
+      expect([own.on.open, socket.onopen]).toEqual([null, null]);
+      // Asked of something that is no socket they throw.
+      for (const name of ["onopen", "onmessage", "onerror", "onclose"]) {
+        const { get, set } = Object.getOwnPropertyDescriptor(p.WebSocket.prototype, name)!;
+        expect(thrown(() => get!.call({})), name).toBeInstanceOf(TypeError);
+        expect(thrown(() => set!.call({}, handler)), name).toBeInstanceOf(TypeError);
+      }
+    });
+    it("is told its events by the browser, on itself: the script makes none, listens for none, and is in no listener's way", () => {
+      const p = pageAt();
+      const real = [EventTarget.prototype.addEventListener, EventTarget.prototype.dispatchEvent] as const;
+      const calls: string[] = [];
+      EventTarget.prototype.addEventListener = function (this: EventTarget, ...args: Parameters<EventTarget["addEventListener"]>) {
+        calls.push(`addEventListener ${args[0]}`);
+        return real[0].apply(this, args);
+      };
+      EventTarget.prototype.dispatchEvent = function (this: EventTarget, event: Event) {
+        calls.push(`dispatchEvent ${event.type}`);
+        return real[1].call(this, event);
+      };
+      try {
+        const { socket } = otherOf(p);
+        expect(calls).toEqual([]);
+        const got: Event[] = [];
+        real[0].call(socket, "message", (e) => got.push(e));
+        // What the browser tells on the socket is what a listener hears: the event itself.
+        const event = new MessageEvent("message", { data: "x" });
+        real[1].call(socket, event);
+        expect([got.length, got[0] === event, event.target === socket]).toEqual([1, true, true]);
+        expect(calls).toEqual([]);
+      } finally {
+        [EventTarget.prototype.addEventListener, EventTarget.prototype.dispatchEvent] = real;
+      }
+    });
+    it("is of a page's class that extends WebSocket, with the class's methods, fields and constructor, and so is one of a class that extends that class", () => {
+      const p = pageAt();
+      const made: string[] = [];
+      class Chat extends p.WebSocket {
+        room = "lobby";
+        readonly sent: unknown[] = [];
+        #secret = "kept";
+        constructor(room: string, protocols?: string[]) {
+          made.push("before super");
+          super(`wss://other.example/chat/${room}`, protocols);
+          made.push(`after super: room ${this.room}, state ${this.readyState}, url ${this.url}`);
+          this.room = room;
+        }
+        greet(): void {
+          this.send(`hello ${this.room}`);
+        }
+        override send(data: string): void {
+          this.sent.push(data);
+          super.send(data);
+        }
+        secret(): string {
+          return this.#secret;
+        }
+      }
+      class Loud extends Chat {
+        volume = 11;
+        override greet(): void {
+          this.send(`HELLO ${this.room}`.padEnd(this.volume, "!"));
+        }
+      }
+      const chat = new Chat("a", ["chat"]);
+      const own = p.natives.at(-1)!;
+      expect(made).toEqual(["before super", "after super: room lobby, state 0, url wss://other.example/chat/a"]);
+      expect([own.socket === chat, own.url, own.protocols]).toEqual([true, "wss://other.example/chat/a", ["chat"]]);
+      expect([chat instanceof Chat, chat instanceof p.WebSocket, chat instanceof EventTarget, chat instanceof Loud, chat.constructor === Chat, Object.getPrototypeOf(chat) === Chat.prototype]).toEqual([true, true, true, false, true, true]);
+      expect([Object.keys(chat), chat.room, chat.secret()]).toEqual([["room", "sent"], "a", "kept"]);
+      chat.greet();
+      expect([chat.sent, own.calls]).toEqual([["hello a"], [{ method: "send", args: ["hello a"] }]]);
+      const loud = new Loud("b");
+      const louder = p.natives.at(-1)!;
+      expect([loud instanceof Loud, loud instanceof Chat, loud instanceof p.WebSocket, Object.getPrototypeOf(loud) === Loud.prototype, Object.prototype.toString.call(loud)]).toEqual([true, true, true, true, "[object WebSocket]"]);
+      loud.greet();
+      expect([loud.sent, louder.calls, louder.protocols]).toEqual([["HELLO b!!!!"], [{ method: "send", args: ["HELLO b!!!!"] }], []]);
+      // What a class made is of that class, and nothing else is: not one made by WebSocket itself, at any address.
+      expect([new p.WebSocket(ELSEWHERE) instanceof Chat, socketOf(p).socket instanceof Chat, new StandInNative("", []) instanceof Chat, Chat.prototype instanceof Chat]).toEqual([false, false, false, false]);
+    });
+    it("is held by what a page changes on WebSocket.prototype: a method it wrapped, and an attribute it replaced", () => {
+      const p = pageAt();
+      const proto = p.WebSocket.prototype as unknown as Record<string, unknown>;
+      const before = ["send", "close", "readyState"].map((name) => Object.getOwnPropertyDescriptor(proto, name)!);
+      const real = { send: p.WebSocket.prototype.send, close: p.WebSocket.prototype.close };
+      const wrapped: string[] = [];
+      // One made before the change, and one made after.
+      const first = otherOf(p);
+      try {
+        p.WebSocket.prototype.send = function (this: WebSocket, ...args: [never]) {
+          wrapped.push(`send ${JSON.stringify(args)}`);
+          return real.send.apply(this, args);
+        };
+        p.WebSocket.prototype.close = function (this: WebSocket, ...args: []) {
+          wrapped.push(`close ${JSON.stringify(args)}`);
+          return real.close.apply(this, args);
+        };
+        Object.defineProperty(proto, "readyState", { get: () => "what the page says", configurable: true, enumerable: true });
+        for (const { socket, own } of [first, otherOf(p)]) {
+          socket.send("x");
+          socket.close();
+          socket.close(3000, "why");
+          expect(wrapped.splice(0)).toEqual(['send ["x"]', "close []", 'close [3000,"why"]']);
+          expect(own.calls).toEqual([{ method: "send", args: ["x"] }, { method: "close", args: [] }, { method: "close", args: [3000, "why"] }]);
+          // The page's attribute is what the page reads; the browser's own is not asked, and says what it said.
+          expect([socket.readyState, own.readyState]).toEqual(["what the page says", 0]);
+        }
+      } finally {
+        for (const [i, name] of ["send", "close", "readyState"].entries()) Object.defineProperty(proto, name, before[i]!);
+      }
+    });
+    it("is made by the browser's WebSocket as the script found it, whatever the page's WebSocket is by then", () => {
+      const p = pageAt();
+      const WS = p.WebSocket;
+      class Mock {
+        constructor() {
+          throw new Error("the page's replacement was used");
+        }
+      }
+      (p.win as unknown as { WebSocket: unknown }).WebSocket = Mock;
+      const socket = new WS(ELSEWHERE);
+      expect([p.natives.length, socket instanceof WS, socket.url]).toEqual([1, true, ELSEWHERE]);
+    });
+    // A browser makes its own object with its own prototype when what it is made for has none to give. To a page
+    // that prototype is WebSocket.prototype, and the page must not be given the browser's own in its place.
+    it("is a WebSocket of the page when it is made for something that has no prototype to give", () => {
+      const made: object[] = [];
+      /** A browser's own WebSocket that does so. */
+      function Falling(this: unknown): object {
+        const given = (new.target as { prototype?: unknown }).prototype;
+        const socket = Reflect.construct(EventTarget, [], Object(given) === given ? new.target : Falling) as object;
+        made.push(socket);
+        return socket;
+      }
+      Falling.prototype = Object.create(EventTarget.prototype, { url: { get: () => "the browser's own says" } }) as object;
+      const p = page(form, { native: Falling });
+      const bare = function () {}.bind(null);
+      const socket = Reflect.construct(p.WebSocket, [ELSEWHERE], bare) as WebSocket;
+      expect([made[0] === socket, Object.getPrototypeOf(socket) === p.WebSocket.prototype, socket instanceof p.WebSocket, socket.url]).toEqual([true, true, true, "the browser's own says"]);
+      // Made for a class of the page's, it is of that class.
+      class Chat extends p.WebSocket {}
+      expect(Object.getPrototypeOf(new Chat(ELSEWHERE)) === Chat.prototype).toBe(true);
+    });
+    it("is not among the sockets the script says goodbye for when the page goes away: the browser closes its own", () => {
+      const p = pageAt();
+      const { socket, own } = otherOf(p);
+      const seen = told(socket);
+      expect(kept(p)).toEqual([]);
+      p.listeners.get("pagehide")!({} as never);
+      expect([seen, own.calls, p.posted]).toEqual([[], [], []]);
     });
   });
 
@@ -1774,7 +2070,11 @@ describe.each(PAGE_FORMS)("the page's WebSocket (%s)", (_form, form) => {
     it("still refuses what is not valid, and still leaves other addresses to the browser's own", () => {
       const p = pageAt(undefined, false);
       expect(thrown(() => new p.WebSocket("/ws", ["a", "a"]))?.name).toBe("SyntaxError");
-      expect(new p.WebSocket("wss://example.com/")).toBeInstanceOf(StandInNative);
+      const other = new p.WebSocket("wss://example.com/");
+      expect(p.natives.map((n) => n.url)).toEqual(["wss://example.com/"]);
+      // Such a socket is the browser's to open or fail: the script tells nothing of it.
+      const seen = told(other);
+      return settle().then(() => expect([seen, other.readyState]).toEqual([[], 0]));
     });
     // A browser's own tells nothing before the page's loop has turned (a task). A page that makes a socket, waits on
     // promises that are already settled, and only then adds its listeners is told of the failure.

@@ -183,6 +183,9 @@ const outline = (trace) => trace.filter((t) => t.event).map((t) => (t.event === 
  *   "fault"    they are known to differ, and it is a fault (`why`): the test is marked as failing;
  *   "differs"  they differ on purpose or cannot be made equal (`why`): each trace is held as it is.
  *              `preview` is what the preview's WebSocket gives.
+ * All of this is of a socket of the box. Run with addresses that are not the box's, where the
+ * socket is the browser's own, every scenario must come out as the browser's own (the check in
+ * a browser runs them all so).
  * `racy` scenarios depend on which of two things happens first: the tests make each order
  * happen, and the check in a browser takes what comes, which must be the browser's own
  * trace or the one other that is known (`orElse`).
