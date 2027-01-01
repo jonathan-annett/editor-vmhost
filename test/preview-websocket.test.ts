@@ -29,6 +29,8 @@ function fakeServer(opts: { answer?: (head: string) => Promise<string | Uint8Arr
   let head: string | null = null;
   let wake: (() => void) | null = null;
   let ended = false;
+  /** How long the connection takes to take each write, in ms: a stream to the box may be slow to take bytes. */
+  let takes = 0;
   const stream: ByteDuplex & { closed: boolean } = {
     closed: false,
     readable: new ReadableStream<Uint8Array>({ start: (c) => void (toClient = c) }),
@@ -39,6 +41,7 @@ function fakeServer(opts: { answer?: (head: string) => Promise<string | Uint8Arr
         next.set(chunk, got.length);
         got = next;
         wake?.();
+        if (takes) return new Promise<void>((r) => setTimeout(r, takes));
       },
       close() {
         ended = true;
@@ -95,7 +98,7 @@ function fakeServer(opts: { answer?: (head: string) => Promise<string | Uint8Arr
       await more();
     }
   }
-  return { stream, send, handshake, frame, hangUp: () => toClient.close(), reset: () => toClient.error(new Error("ECONNRESET")) };
+  return { stream, send, handshake, frame, hangUp: () => toClient.close(), reset: () => toClient.error(new Error("ECONNRESET")), slow: (ms: number) => void (takes = ms) };
 }
 
 /** A client on `server`, with what it reported, and a way to wait for a report. */
@@ -502,6 +505,86 @@ describe("the WebSocket client", () => {
     expect([...clientFrame(1, enc.encode("Hello"), new Uint8Array([0x37, 0xfa, 0x21, 0x3d]))]).toEqual([0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58]); // the RFC's example
     expect(validCloseCode(1000) && validCloseCode(3000) && validCloseCode(4999)).toBe(true);
     expect(validCloseCode(1001) || validCloseCode(999) || validCloseCode(5000) || validCloseCode(3000.5)).toBe(false);
+  });
+
+  // A page's send() followed at once by close(): what was sent is written, whole and in order, and the goodbye
+  // after it, however long the stream takes over it.
+  describe("what is sent before close()", () => {
+    const open = async () => {
+      const server = fakeServer();
+      const c = client(server);
+      await server.handshake();
+      await c.until(1);
+      return { server, c };
+    };
+    const big = new Uint8Array(1024 * 1024).map((_, i) => (i * 31) & 0xff);
+    afterEach(() => vi.useRealTimers());
+
+    it("is written before the goodbye, in the order sent, and what is sent after close() is not", async () => {
+      const { server, c } = await open();
+      c.socket.send("one");
+      c.socket.send(big);
+      c.socket.send("");
+      c.socket.send(new Uint8Array([7]).buffer);
+      c.socket.close(3000, "bye");
+      c.socket.send("too late");
+      const frames = [];
+      for (let i = 0; i < 5; i++) frames.push((await server.frame())!);
+      expect(frames.map((f) => [f.opcode, f.payload.length])).toEqual([[1, 3], [2, big.length], [1, 0], [2, 1], [8, 5]]);
+      expect([dec.decode(frames[0]!.payload), frames[1]!.payload, dec.decode(frames[4]!.payload.subarray(2))]).toEqual(["one", big, "bye"]);
+      server.send(closeFrame(3000, "bye"));
+      expect(await c.until(2)).toEqual([{ open: "" }, { close: 3000, reason: "bye", clean: true }]);
+      // Nothing more was written: the stream was ended after the goodbye.
+      expect(await server.frame()).toBeNull();
+    });
+    it("is written whole to a stream that is slow to take bytes, and the server's answer to the goodbye is waited for from when the goodbye is written", async () => {
+      const { server, c } = await open();
+      vi.useFakeTimers();
+      // Each write takes 2 s: the message is taken after 2 s, and the goodbye after 4 s.
+      server.slow(2000);
+      c.socket.send(big);
+      c.socket.close(1000);
+      // More than 3 s after close(), and less than 3 s after the goodbye was written.
+      await vi.advanceTimersByTimeAsync(6500);
+      expect(c.seen.length).toBe(1);
+      server.send(closeFrame(1000));
+      await vi.advanceTimersByTimeAsync(10);
+      expect([c.seen[1], c.failed]).toEqual([{ close: 1000, reason: "", clean: true }, [false]]);
+      vi.useRealTimers();
+      expect([(await server.frame())!.payload, (await server.frame())!.opcode]).toEqual([big, 8]);
+    });
+    it("is written whole also when the server never answers the goodbye: the wait of 3 s begins when the goodbye is written, and cuts nothing off", async () => {
+      const { server, c } = await open();
+      vi.useFakeTimers();
+      server.slow(2000);
+      c.socket.send("first");
+      c.socket.send(big);
+      c.socket.close(1000);
+      // The goodbye is written 6 s after close(), and not answered.
+      await vi.advanceTimersByTimeAsync(8900);
+      expect(c.seen.length).toBe(1);
+      await vi.advanceTimersByTimeAsync(200);
+      expect([c.seen[1], c.failed]).toEqual([{ close: 1006, reason: "", clean: false }, [false]]);
+      await vi.advanceTimersByTimeAsync(5000);
+      vi.useRealTimers();
+      expect([dec.decode((await server.frame())!.payload), (await server.frame())!.payload, (await server.frame())!.opcode, await server.frame()]).toEqual(["first", big, 8, null]);
+    });
+    it("is written whole when the server says goodbye while it is being written, and when the connection is given up then", async () => {
+      for (const how of ["the server's goodbye", "abort()"] as const) {
+        const { server, c } = await open();
+        vi.useFakeTimers();
+        server.slow(2000);
+        c.socket.send("first");
+        c.socket.send(big);
+        if (how === "abort()") c.socket.abort();
+        else server.send(closeFrame(1001, "going"));
+        await vi.advanceTimersByTimeAsync(10);
+        expect(c.seen[1], how).toEqual(how === "abort()" ? { close: 1006, reason: "", clean: false } : { close: 1001, reason: "going", clean: true });
+        await vi.advanceTimersByTimeAsync(10000);
+        vi.useRealTimers();
+        expect([dec.decode((await server.frame())!.payload), (await server.frame())!.payload], how).toEqual(["first", big]);
+      }
+    });
   });
 });
 
@@ -996,6 +1079,66 @@ describe("serving a page's socket", () => {
         await vi.advanceTimersByTimeAsync(10100);
         expect(down.length).toBe(1);
       }
+    });
+  });
+
+  // The script hands over what a page sent and then the page's goodbye, one after the other (send("x"); close()).
+  describe("a message and then a goodbye, one after the other", () => {
+    const opened = async () => {
+      const server = fakeServer();
+      const out = collect();
+      let done = 0;
+      const served = serveSocket({ port: 3000, path: "/", protocols: [] }, async () => server.stream, out.push, () => done++);
+      await server.handshake();
+      await out.until(1);
+      return { server, out, served, done: () => done };
+    };
+    afterEach(() => vi.useRealTimers());
+
+    it("tells the server every message, in order, and then the goodbye as the page gave it", async () => {
+      for (const goodbye of [{ type: "close", code: 3000, reason: "done" }, { type: "close" }]) {
+        const { server, out, served, done } = await opened();
+        served.up({ type: "send", data: "one" });
+        served.up({ type: "send", data: new Uint8Array([1, 2, 3]).buffer });
+        for (let i = 0; i < 1000; i++) served.up({ type: "send", data: `m${i}` });
+        served.up(goodbye);
+        served.up({ type: "send", data: "too late" });
+        const frames = [];
+        for (let i = 0; i < 1003; i++) frames.push((await server.frame())!);
+        expect(frames.slice(0, 1002).map((f) => (f.opcode === 1 ? dec.decode(f.payload) : [...f.payload]))).toEqual(["one", [1, 2, 3], ...Array.from({ length: 1000 }, (_, i) => `m${i}`)]);
+        expect([frames[1002]!.opcode, dec.decode(frames[1002]!.payload.subarray(2))]).toEqual([8, goodbye.reason ?? ""]);
+        server.send(goodbye.code ? closeFrame(goodbye.code, "done") : serverFrame(0x88));
+        expect((await out.until(2))[1]).toEqual({ type: "close", code: goodbye.code ?? 1005, reason: goodbye.reason ?? "", clean: true });
+        expect([out.down.length, done(), await server.frame()]).toEqual([2, 1, null]);
+      }
+    });
+    it("tells the server a message of the largest size taken, whole, before the goodbye, over a stream that is slow to take bytes", async () => {
+      const { server, out, served } = await opened();
+      const whole = new Uint8Array(MAX_SOCKET_MESSAGE).map((_, i) => (i * 31 + (i >>> 8)) & 0xff);
+      vi.useFakeTimers();
+      server.slow(5000);
+      served.up({ type: "send", data: whole.buffer.slice(0) });
+      served.up({ type: "close", code: 1000, reason: "" });
+      await vi.advanceTimersByTimeAsync(9000);
+      // The message took 5 s, the goodbye is not yet written: the page is told nothing, not after 3 s either.
+      expect(out.down.length).toBe(1);
+      await vi.advanceTimersByTimeAsync(1100);
+      server.send(closeFrame(1000));
+      await vi.advanceTimersByTimeAsync(10);
+      expect(out.down[1]).toEqual({ type: "close", code: 1000, reason: "", clean: true });
+      vi.useRealTimers();
+      const sent = (await server.frame())!;
+      expect([sent.opcode, sent.payload.length, sent.payload.every((b, i) => b === whole[i]), (await server.frame())!.opcode]).toEqual([2, MAX_SOCKET_MESSAGE, true, 8]);
+    }, 30_000);
+    it("ends the socket at a message over the bound, and the goodbye that follows it is not said: the page is told an error and 1006, once", async () => {
+      const { server, out, served, done } = await opened();
+      served.up({ type: "send", data: "in time" });
+      served.up({ type: "send", data: new ArrayBuffer(MAX_SOCKET_MESSAGE + 1) });
+      served.up({ type: "close", code: 1000, reason: "" });
+      expect((await out.until(2))[1]).toEqual({ type: "close", code: 1006, reason: "", clean: false });
+      // What was sent before it was written; then the connection is ended, with no goodbye.
+      expect([dec.decode((await server.frame())!.payload), await server.frame()]).toEqual(["in time", null]);
+      expect([out.down.length, done()]).toEqual([2, 1]);
     });
   });
 

@@ -187,7 +187,12 @@ export function installPage(win: PageWindow): void {
     #state = 0;
     #url = "";
     #protocol = "";
+    /** What was given to send() and is not yet handed to the editor: a Blob that is being read, and whatever was sent after it. */
     #sends: Promise<unknown> = Promise.resolve();
+    /** How many of those there are, the page's goodbye among them. */
+    #waiting = 0;
+    /** The page's goodbye, until it is said to the editor's side: it waits for what was sent before it. */
+    #goodbye: { type: string; code?: number; reason?: string } | null = null;
     #on: Record<string, Handler> = { open: null, message: null, error: null, close: null };
     #calls: Record<string, (event: Event) => void> = {};
     #binaryType: "blob" | "arraybuffer" = "blob";
@@ -309,18 +314,35 @@ export function installPage(win: PageWindow): void {
       const data = sendable(given);
       if (this.#state === 0) throw new DOMException("The WebSocket is still connecting.", "InvalidStateError");
       if (this.#state !== 1) return;
-      let bytes: string | ArrayBuffer | Promise<ArrayBuffer>;
-      if (typeof data === "string") bytes = data;
-      else if (data instanceof Blob) bytes = data.arrayBuffer();
-      else if (data instanceof ArrayBuffer) bytes = data.slice(0);
-      else bytes = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
-      // In order, also when a Blob has to be read first.
+      // Whether it is sent was decided here, while the socket is open: a close() that follows does not take it back.
+      if (data instanceof Blob) return this.#later(data.arrayBuffer(), (value) => this.#hand(value));
+      // The page keeps its own bytes: the editor is given a copy.
+      const value = typeof data === "string" ? data : data instanceof ArrayBuffer ? data.slice(0) : data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+      // Handed over at once, unless a Blob sent before it is still being read: then after it, to keep the order.
+      if (this.#waiting) this.#later(value, (value) => this.#hand(value));
+      else this.#hand(value);
+    }
+
+    /** Hands one message to the editor's side. A socket that is over by now has nowhere to send it: it is dropped, as by a browser. */
+    #hand(value: string | ArrayBuffer): void {
+      if (this.#state !== 3) this.#port!.postMessage({ type: "send", data: value }, typeof value === "string" ? [] : [value]);
+    }
+
+    /** Does `then` with `what`, once it is there, after everything that waits already. What cannot be had (a Blob that cannot be read) is dropped. */
+    #later<T>(what: T | Promise<T>, then: (value: T) => void): void {
+      this.#waiting++;
       this.#sends = this.#sends
-        .then(() => bytes)
-        .then((value) => {
-          if (this.#state === 1) this.#port!.postMessage({ type: "send", data: value }, typeof value === "string" ? [] : [value]);
-        })
-        .catch(() => {});
+        .then(() => what)
+        .then(then)
+        .catch(() => {})
+        .then(() => void this.#waiting--);
+    }
+
+    /** Says the page's goodbye to the editor's side, once. */
+    #bye(): void {
+      const said = this.#goodbye;
+      this.#goodbye = null;
+      if (said) this.#port?.postMessage(said);
     }
 
     // Neither argument is needed: close.length is 0, as the browser's own.
@@ -340,8 +362,10 @@ export function installPage(win: PageWindow): void {
       // With neither a code nor a reason the goodbye has no code, as a browser's. An editor's side that did not say it
       // takes that would drop the socket, and one cannot have said so while the socket is connecting: it is told 1000.
       const said = given === undefined && reason === undefined && this.#bare ? { type: "close" } : { type: "close", code: given ?? 1000, reason: why };
-      // After what was sent before it.
-      this.#sends = this.#sends.then(() => this.#port?.postMessage(said));
+      // After everything that was sent before it: at once, unless some of that still waits to be handed over.
+      this.#goodbye = said;
+      if (this.#waiting) this.#later(null, () => this.#bye());
+      else this.#bye();
       // A socket closed while it is connecting has failed, as a browser's: the page is told an error and a close
       // with 1006 from a task, by the script itself and whatever the server does, and never that it is open. The
       // goodbye above is for the editor's side, which lets the attempt go; its port is let go once the page is told.
@@ -358,7 +382,9 @@ export function installPage(win: PageWindow): void {
 
     /** The page is going away: say goodbye for it, as a browser would. */
     #leave(): void {
-      if (this.#state < 2) this.#port?.postMessage({ type: "close", code: 1000, reason: "" });
+      // Also for a socket whose own goodbye still waits for a Blob to be read: what waits is not sent any more.
+      if (this.#state < 2 || this.#goodbye) this.#port?.postMessage({ type: "close", code: 1000, reason: "" });
+      this.#goodbye = null;
       this.#port?.close();
     }
 

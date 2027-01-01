@@ -379,8 +379,12 @@ export function runWebSocket(stream: ByteDuplex, request: SocketRequest, events:
       state = "closing";
       sendClose(code, reason);
       // A server that never says goodbye is not waited for long. No answer is no failure: a browser, which waits
-      // longer, then tells a page a close that is not clean and no error.
-      closeTimer = setTimeout(ended, CLOSE_WAIT_MS);
+      // longer, then tells a page a close that is not clean and no error. The wait is for the answer to the
+      // goodbye, so it begins when the goodbye is written: what was sent before it is written first, and a
+      // stream that is slow to take a large message is given the time it needs.
+      void writes.then(() => {
+        if (state === "closing") closeTimer = setTimeout(ended, CLOSE_WAIT_MS);
+      });
     },
     abort() {
       fail();

@@ -116,6 +116,26 @@ async function choices(env, cases) {
 
 const SIZES = [0, 1, 125, 126, 65535, 65536, 1024 * 1024];
 
+/**
+ * What the server's /sum answers a goodbye with, for `messages` (text, or bytes as a Uint8Array) and the goodbye
+ * `told`: their number, and a sum that changes with any byte of any of them, with their kinds and with their order.
+ */
+function summed(messages, told) {
+  let h = 0x811c9dc5;
+  const add = (byte) => void (h = Math.imul(h ^ byte, 0x01000193) >>> 0);
+  for (const m of messages) {
+    const bytes = typeof m === "string" ? new TextEncoder().encode(m) : m;
+    add(typeof m === "string" ? 116 : 98);
+    for (const byte of [bytes.length & 0xff, (bytes.length >>> 8) & 0xff, (bytes.length >>> 16) & 0xff, bytes.length >>> 24]) add(byte);
+    for (let i = 0; i < bytes.length; i++) add(bytes[i]);
+  }
+  return `${messages.length} #${h.toString(16)}, ${told}`;
+}
+
+/** The thousand messages of the scenario that sends a thousand with Blobs among them: every seventh a Blob, every fifth of the others bytes. */
+const thousand = (i) => (i % 7 === 6 ? { blob: `b${i}` } : i % 5 === 4 ? new Uint8Array([i & 0xff, i >>> 8]) : `m${i}`);
+
+
 /** A turn of the page's loop: every listener of an event that has come has been called by then. */
 const turn = () => new Promise((r) => setTimeout(r, 0));
 
@@ -838,8 +858,7 @@ export const scenarios = [
   },
   {
     name: "text sent just before close() reaches the server",
-    expect: "fault",
-    why: "the preview's WebSocket hands a message over a moment after send() returns, and only if the socket is still open then: the message is dropped",
+    expect: "same",
     run: (env) =>
       session(env, "/tally", (socket) => {
         socket.send("last words");
@@ -848,8 +867,7 @@ export const scenarios = [
   },
   {
     name: "bytes sent just before close() reach the server",
-    expect: "fault",
-    why: "as text sent just before close()",
+    expect: "same",
     run: (env) =>
       session(env, "/tally", (socket) => {
         socket.send(pattern(10));
@@ -858,9 +876,8 @@ export const scenarios = [
   },
   {
     name: "a Blob sent just before close() reaches the server",
-    expect: "fault",
-    why: "as text sent just before close(); a Blob is read first, which takes longer still",
-    inNode: { why: "Node's own WebSocket drops the Blob too", own: [made("/tally"), opened, closed(4001, "binary:4", true)] },
+    expect: "same",
+    inNode: { why: "Node's own WebSocket drops a Blob that is followed at once by close()", own: [made("/tally"), opened, closed(4001, "binary:4", true)] },
     run: (env) =>
       session(env, "/tally", (socket) => {
         socket.send(new Blob(["blob"]));
@@ -869,8 +886,7 @@ export const scenarios = [
   },
   {
     name: "several messages sent just before close() all reach the server, in order",
-    expect: "fault",
-    why: "as text sent just before close(): every one of them is dropped",
+    expect: "same",
     run: (env) =>
       session(env, "/tally", (socket) => {
         socket.send("one");
@@ -878,6 +894,205 @@ export const scenarios = [
         socket.send("three");
         socket.close(1000);
       }),
+  },
+  {
+    name: "an ArrayBuffer, a view of one and a view that begins within one, each sent just before close(), reach the server as they are",
+    expect: "same",
+    run: async (env) => {
+      const out = [];
+      const bytes = pattern(64);
+      const kinds = [
+        ["an ArrayBuffer", () => pattern(10).buffer],
+        ["a view", () => pattern(10)],
+        ["a view that begins within", () => bytes.subarray(10, 20)],
+        ["a DataView that begins within", () => new DataView(bytes.buffer, 3, 5)],
+        ["wider numbers that begin within", () => new Uint16Array(bytes.buffer, 2, 4)],
+        ["no bytes", () => new ArrayBuffer(0)],
+        ["no text", () => ""],
+      ];
+      for (const [name, data] of kinds) {
+        const trace = await session(env, "/sum", (socket) => {
+          socket.send(data());
+          socket.close(1000);
+        });
+        out.push(`${name}: ${outline(trace)}`);
+      }
+      return out;
+    },
+  },
+  {
+    name: "messages of every kind sent just before close() all reach the server, in the order sent, and the page keeps its own",
+    expect: "same",
+    inNode: {
+      why: "Node's own WebSocket drops the Blobs among them",
+      own: [made("/tally"), opened, { note: "the page still has 64 bytes, as they were: true" }, closed(4009, "text:one,binary:64,binary:4,binary:10,text:,binary:0,binary:5,text:after the blobs,binary:9", true)],
+    },
+    run: (env) =>
+      session(env, "/tally", (socket, w) => {
+        const bytes = pattern(64);
+        for (const data of ["one", bytes.buffer, new Blob(["blob"]), bytes.subarray(10, 20), "", new Blob([]), new DataView(bytes.buffer, 3, 5), "after the blobs", new Blob(["last blob"])]) socket.send(data);
+        socket.close(1000);
+        w.note(`the page still has ${bytes.byteLength} bytes, as they were: ${mark(bytes) === mark(pattern(64))}`);
+      }),
+  },
+  {
+    name: "a message of 1 MiB sent just before close() reaches the server whole, as text and as bytes",
+    expect: "same",
+    run: async (env) => {
+      const out = [];
+      for (const data of [text(1024 * 1024), pattern(1024 * 1024)]) {
+        const trace = await session(env, "/sum", (socket) => {
+          socket.send(data);
+          socket.close(1000);
+        });
+        out.push(outline(trace));
+      }
+      return out;
+    },
+  },
+  {
+    name: "a message of exactly 16 MiB sent just before close() reaches the server whole",
+    expect: "same",
+    run: (env) =>
+      session(env, "/sum", (socket) => {
+        socket.send(pattern(16 * 1024 * 1024));
+        socket.close(1000);
+      }),
+  },
+  {
+    name: "a message from the page of more than 16 MiB, sent just before close(), reaches the server",
+    expect: "differs",
+    why: "the editor takes no message over MAX_SOCKET_MESSAGE (16 MiB) from a page and ends the socket: the page is told an error and a close with 1006",
+    preview: [made("/tally"), opened, failed, closed(1006, "", false)],
+    run: (env) =>
+      session(env, "/tally", (socket) => {
+        socket.send(new Uint8Array(16 * 1024 * 1024 + 1));
+        socket.close(1000);
+      }),
+  },
+  {
+    name: "a thousand messages sent just before close() all reach the server, in order",
+    expect: "same",
+    run: (env) =>
+      session(env, "/sum", (socket) => {
+        for (let i = 0; i < 1000; i++) socket.send(i % 5 === 4 ? new Uint8Array([i & 0xff, i >>> 8]) : `m${i}`);
+        socket.close(1000);
+      }),
+  },
+  {
+    name: "a thousand messages with Blobs among them, sent just before close(), all reach the server, in order",
+    expect: "same",
+    inNode: {
+      why: "Node's own WebSocket drops the Blobs among them",
+      own: [
+        made("/sum"),
+        opened,
+        closed(
+          4000,
+          summed(
+            Array.from({ length: 1000 }, (_, i) => thousand(i)).map((m) => (m.blob ? new TextEncoder().encode(m.blob) : m)),
+            'code 3000 "all said"',
+          ),
+          true,
+        ),
+      ],
+    },
+    run: (env) =>
+      session(env, "/sum", (socket) => {
+        for (let i = 0; i < 1000; i++) {
+          const m = thousand(i);
+          socket.send(m.blob ? new Blob([m.blob]) : m);
+        }
+        socket.close(3000, "all said");
+      }),
+  },
+  {
+    name: "messages sent in the open handler, and close() after them there, reach the server before the goodbye",
+    expect: "same",
+    run: async (env) => {
+      const socket = new env.WebSocket(env.at("/sum"));
+      const w = watch(socket);
+      socket.onopen = () => {
+        socket.send("hello");
+        socket.send(pattern(5));
+        socket.close(3000, "and goodbye");
+        w.note(`in the open handler, after close(): state ${socket.readyState}`);
+      };
+      return w.done();
+    },
+  },
+  {
+    name: "an answer sent in a message handler, and close() after it there, reaches the server before the goodbye",
+    expect: "same",
+    run: async (env) => {
+      const socket = new env.WebSocket(env.at("/sum?greet"));
+      const w = watch(socket);
+      socket.onmessage = (e) => {
+        socket.send(`you said ${e.data}`);
+        socket.close(1000);
+      };
+      return w.done();
+    },
+  },
+  {
+    name: "the goodbye that follows a message is told to the server after it, as the page gave it: with a code, with a code and a reason, and with none",
+    expect: "same",
+    run: async (env) => {
+      const out = [];
+      const ways = [
+        ["close(1000)", (socket) => socket.close(1000)],
+        ['close(3001, "done")', (socket) => socket.close(3001, "done")],
+        ["close()", (socket) => socket.close()],
+        ["close(undefined)", (socket) => socket.close(undefined)],
+        ['close(4999, "")', (socket) => socket.close(4999, "")],
+      ];
+      for (const [name, close] of ways) {
+        const trace = await session(env, "/sum", (socket) => {
+          socket.send("the last");
+          socket.send(pattern(3));
+          close(socket);
+        });
+        out.push(`${name}: ${outline(trace)}`);
+      }
+      return out;
+    },
+  },
+  {
+    name: "of what is sent around close(), what was sent before it reaches the server and what is sent after it does not, and nothing is thrown",
+    expect: "same",
+    run: async (env) => {
+      const socket = new env.WebSocket(env.at("/tally"));
+      const w = watch(socket);
+      if (await w.opened()) {
+        socket.send("before");
+        socket.send(pattern(2));
+        socket.close(1000);
+        const after = ["after", pattern(7), pattern(7).buffer, new Blob(["after"])];
+        w.note(`while closing (state ${socket.readyState}): ${after.map((data) => tried(() => socket.send(data))).join(", ")}`);
+        await w.closed();
+        w.note(`when closed (state ${socket.readyState}): ${after.map((data) => tried(() => socket.send(data))).join(", ")}`);
+      }
+      return w.done();
+    },
+  },
+  {
+    // Whether such a close is clean is not held: Chrome's own says so or not from one run to the next.
+    name: "a server that says goodbye while the page is sending: the page is told the server's goodbye, and nothing of what could not be sent",
+    expect: "same",
+    run: async (env) => {
+      const socket = new env.WebSocket(env.at("/close?code=3000&reason=first"));
+      const w = watch(socket);
+      const sends = [];
+      socket.onopen = () => {
+        for (let i = 0; i < 50; i++) sends.push(tried(() => socket.send(i % 3 === 2 ? new Blob([`b${i}`]) : `m${i}`)));
+      };
+      await w.closed();
+      // What is sent now finds the socket closed: it is dropped, and nothing is thrown.
+      for (const data of ["late", pattern(3), new Blob(["late"])]) sends.push(tried(() => socket.send(data)));
+      await turn();
+      const trace = await w.done();
+      return `${trace.filter((t) => t.event).map((t) => (t.event === "close" ? `close ${t.code} "${t.reason}"` : t.event)).join(", ")}; every send(): ${[...new Set(sends)].join(", ")}; state ${socket.readyState}`;
+    },
   },
   {
     name: "what was sent a moment before close() has reached the server",

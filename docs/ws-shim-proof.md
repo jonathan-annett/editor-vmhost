@@ -28,7 +28,9 @@ is the browser's own, of the page's class, and that whatever is asked of it is a
 browser's own, with exactly what the page gave; what `binaryType` takes and what it ignores, in every
 state of the socket, and that bytes come as the kind it names when they are given to the page; every kind of data given to `send()`, and what it
 refuses in every state of the socket (nothing, what cannot be made text, memory that is
-shared or can change its size); `close()` and its arguments, and what it says to an editor's
+shared or can change its size); that what was given to `send()` before `close()` is handed
+to the editor in the order sent, a Blob in its place, and the goodbye after all of it, and
+that nothing given after `close()` is; `close()` and its arguments, and what it says to an editor's
 side that is older than the script; a socket closed while it is connecting, which the script
 fails by itself, whatever the editor's side says then; the handlers set by name
 (`onmessage = f`): their place among the listeners, what is taken for one, what one gives
@@ -85,7 +87,7 @@ A scenario says how the two stand (`expect`):
   or later) and are skipped below that.
 - `npm run check:ws`: layer 3. Needs Chrome (`CHROME=/path`). `ONLY="part of a name"` runs
   some scenarios; `TRACES=file.json` writes what both pages saw.
-- `SHOW_FAULTS=1 npx vitest run test/preview-ws-shim.test.ts test/preview-ws-end-to-end.test.ts`
+- `SHOW_FAULTS=1 npx vitest run test/preview-ws-end-to-end.test.ts`
   runs the known faults as ordinary tests, to see each one fail and what it gives.
 
 A new scenario goes into `test/support/ws-scenarios.mjs` (it imports nothing: it runs in
@@ -100,7 +102,6 @@ the editor's side (`host.ts`, `websocket.ts`).
 
 | | What a page sees | A browser's own | Where | Chrome |
 |---|---|---|---|---|
-| 1 | `send(x); close()` drops `x`: text, bytes, a Blob, several, also from the open handler. The page is told nothing | sends what was given to `send()` before its goodbye | the script | yes |
 | 7 | A goodbye from the server with a code that RFC 6455 lets no server send, other than 1005, 1006 and 1015 (below 1000, 1004, 1016 to 2999, 5000 and above): error, then close 1006 | Chrome takes any code but 1005, 1006 and 1015, and tells a clean close with it | the editor's side (`validWireCode`) | yes |
 
 ## Differences that are meant
@@ -110,11 +111,11 @@ at an address that is not the box's.
 
 | What a page sees | Why |
 |---|---|
-| `bufferedAmount` is always 0 | every message is handed to the editor at once; the script cannot tell what is still waiting |
+| `bufferedAmount` is always 0 | a message is handed to the editor as soon as it can be; the script cannot tell what is still waiting |
 | A message of more than 16 MiB from the page: error, close 1006. From the server: error, close 1009 "message too big" | the editor's bound, `MAX_SOCKET_MESSAGE` |
 | The 33rd socket open at once, over all pages of the preview: error, close 1006 | the editor's bound, `MAX_SOCKETS` |
 | More than 16 subprotocols, one of more than 100 characters, or an address of more than 8192: the socket is made, and then fails (error, close 1006) | the editor's checks of what a page asks for (`checkSocket`) |
-| A server that never answers the page's goodbye: close 1006 and no error, after 3 s. Chrome tells the same after 60 s (seen by hand, not by the check: it takes a minute) | the editor does not wait long (`CLOSE_WAIT_MS`) |
+| A server that never answers the page's goodbye: close 1006 and no error, 3 s after the goodbye was written to it. Chrome tells the same after 60 s (seen by hand, not by the check: it takes a minute) | the editor does not wait long (`CLOSE_WAIT_MS`) |
 | A server that never answers the opening request: error and close 1006, after 10 s. Chrome tells the same after 240 s (seen by hand) | the same, for the handshake |
 | `extensions` is always `""` | the editor's client offers none (no compression), and refuses a server that uses one |
 | `close(undefined, "why")` sends 1000 and the reason. Chrome throws InvalidAccessError | the standard does not say; Node's own does as the script |
@@ -123,7 +124,9 @@ at an address that is not the box's.
 
 What only the server can see, and no page: the `Origin` it is told is the box's own
 (`http://localhost:<port>`), not the preview's; no cookies and no compression are offered;
-a page that goes away says goodbye with 1000, where a browser says 1001; a socket the page
+a page that goes away says goodbye with 1000, where a browser says 1001, and a Blob it had
+sent that was not yet read, with what was sent after it, is not sent, whether or not the page
+had called `close()`; a socket the page
 closed while it was connecting, when the server had already answered the opening request, is
 said goodbye to with the page's code (1000 if it gave none) and ended without waiting for the
 answer (what a browser's own lets a server see of such a socket is not held here); a server that
@@ -168,6 +171,26 @@ browser either. The script runs before anything of the page, so a page has none 
 The check in a browser holds every scenario for such a socket against Chrome's own, and
 finds no difference. What it cannot show is that a socket nothing refers to is collected, or
 kept while it is open and has listeners: that is the browser's, as for any of its sockets.
+
+## What is sent before `close()`
+
+Whether a message is sent is decided when `send()` is called: the socket was open then. What
+a page gave to `send()` before `close()` reaches the server, whole and in the order sent, and
+the page's goodbye after all of it; what it gives after `close()`, while the socket is closing
+or when it is closed, is dropped, and nothing is thrown.
+
+The script hands text and bytes to the editor's side at once, within `send()` (bytes as a
+copy: the page keeps its own). A Blob has to be read first, so it waits, and whatever is sent
+while one waits is handed over after it, in the order sent; the goodbye of `close()` is said
+at once when nothing waits, and otherwise after the last of what does. A Blob that cannot be
+read is dropped, and what follows it is sent. The editor's side tells the server each message
+and then the goodbye in the order it got them, writes them to the machine one after the
+other, and begins its wait for the server's answer only when the goodbye is written: a large
+message that the machine is slow to take is written whole, and the close is still a clean one.
+
+When the socket is over before a waiting message's turn has come (the server said goodbye
+first, or the connection ended), that message is dropped, as a browser drops what it could
+not send, and the page is told only the close.
 
 ## When a close has an error before it
 
@@ -229,6 +252,12 @@ nothing but `false` for it, and only for a socket the page was told is open, and
 without it means what a close that is not clean always meant, that the connection failed. Its name among the features is for the record of
 what the editor's side says: the script does not look for it.
 
+That a message sent just before `close()` is sent is the script's doing alone, and changed
+no message: the script of now has it sent by any editor's side, which only counts its 3 s for
+the server's answer from the page's `close()` where the one of now counts from when the
+goodbye is written. An older script drops such a message whatever the editor's side: it never
+hands it over.
+
 Both mixes are held by tests named for them, in layers 1 and 2 and in
 `test/preview-websocket.test.ts`. The older side is stood in for there: an editor's side
 that names nothing, refuses a goodbye with no code and says of a close only whether it was
@@ -237,8 +266,8 @@ script is there itself: the file of release v0.1.1 as it was served
 (`test/support/ws-script-v0.1.1.js`, never edited, and held by its sum), run from end to end
 against the editor's side of now and a real server. It connects, sends and hears text and
 bytes, closes with a code and with none (the server and the page are told 1000), is told of
-a server's goodbye, and of a connection that just ends with an error and close 1006: each
-as that release did. One thing it is told otherwise than that release was, and as a browser
+a server's goodbye, and of a connection that just ends with an error and close 1006, and
+drops a message its page sends just before `close()`: each as that release did. One thing it is told otherwise than that release was, and as a browser
 tells it: a socket its page closes while connecting is an error and a close with 1006, at
 once. The suite is not run against it: it has the faults put right since.
 
@@ -272,6 +301,12 @@ once. The suite is not run against it: it has the faults put right since.
   taken off), by itself: that is the `EventTarget`'s, which the page's WebSocket is one of.
   In Chrome the two are the same; Node's own is not a browser's there, so layers 1 and 2
   hold it only as far as Node's does as a browser's.
+- Whether a close is clean when the server says goodbye while the page is still sending.
+  Chrome's own tells such a close with the server's code, and as clean in one run and as not
+  clean in another; the page's WebSocket tells it clean. The scenario holds the code and the
+  reason.
+- What a browser sends of a socket whose page goes away while a Blob given to `send()` is not
+  yet read: a page cannot see it. Layer 1 holds what the script does (above).
 - A page kept for the back and forward buttons and shown again. The script says goodbye for
   its sockets at `pagehide` and does not tell the page: layer 1 holds that as it is.
 - A socket at an address that is not the box's, in any browser but Chrome, and in Node only

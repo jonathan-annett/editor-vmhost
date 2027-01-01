@@ -289,6 +289,24 @@ describe.skipIf(!canCompare).each(PAGE_FORMS)("a page's WebSocket against a real
     });
   });
 
+  // That a message sent just before close() is sent is the script's doing alone: it hands the message to the
+  // editor's side and then the goodbye, and every editor's side has told the server both in the order it got them.
+  describe("a message sent just before close(), when the editor's side is older than the script", () => {
+    it("reaches the server, as when both are of now", async () => {
+      for (const name of ["text sent just before close()", "several messages sent just before close()", "a thousand messages sent just before close()", "messages sent in the open handler, and close() after them there", "an answer sent in a message handler, and close() after it there"]) {
+        const s = scenario(name);
+        expect(await run(s, previews(undefined, "an older editor")), s.name).toEqual(await browsers(s));
+      }
+      await vi.waitFor(() => expect(left()).toEqual([]), 5000);
+    });
+    it("is followed by a goodbye with 1000 where the page gave no code, and by the page's own where it gave one", async () => {
+      const s = scenario("the goodbye that follows a message is told to the server after it");
+      const now = (await run(s, previews())) as string[];
+      expect(now.filter((line) => line.includes("no code")).length).toBe(2);
+      expect(await run(s, previews(undefined, "an older editor"))).toEqual(now.map((line) => line.replace("no code", 'code 1000 ""')));
+    });
+  });
+
   it("ends every connection it made when its sockets are over", async () => {
     const WS = previews();
     for (const name of ["text of every length form", "a server that answers 404", "a frame from the server that breaks the protocol", "the server's goodbye with no code"]) await run(scenario(name), WS);
@@ -533,6 +551,22 @@ describe.skipIf(!canCompare)("a page that still has the script of the first rele
     socket.close();
     expect(outline(await w.done())).toEqual(['close 1000 "" true']);
     expect(await goodbye("/echo?released=opened")).toBe(1000);
+  });
+  // The script of that release hands a message over a moment after send(), and only if the socket is still open
+  // then. The editor's side cannot put that right for it: it is never given the message.
+  it("drops a message its page sends just before close(), as that release did, and sends one that was sent a moment before", async () => {
+    const WS = released().WebSocket;
+    const lost = watch(new WS(at("/tally")));
+    await lost.opened();
+    lost.socket.send("last words");
+    lost.socket.close(1000);
+    expect(outline(await lost.done())).toEqual(["open", 'close 4000 "" true']);
+    const kept = watch(new WS(at("/tally")));
+    await kept.opened();
+    kept.socket.send("last words");
+    await new Promise((r) => setTimeout(r, 0));
+    kept.socket.close(1000);
+    expect(outline(await kept.done())).toEqual(["open", 'close 4001 "text:last words" true']);
   });
   it("leaves nothing open at the server", async () => {
     const WS = released().WebSocket;

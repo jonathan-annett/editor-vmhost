@@ -15,11 +15,6 @@ import { heard, page, PAGE_FORMS, settle, StandInNative, type Posted } from "./s
 // Here is the rest: how addresses are taken, what goes over the port, what
 // the script does with anything the other end of the port may say, what is
 // kept of a socket when it is over, and the console.
-//
-// A test marked `fault` is a known fault: it is expected to fail, and fails
-// the run when the fault is put right, so that the mark comes off.
-// SHOW_FAULTS=1 runs them as ordinary tests, to see each one fail.
-const fault = process.env.SHOW_FAULTS ? it : it.fails;
 
 /** The page's end of every port, by the editor's end: the script keeps it to itself, so it is noted as it is made. */
 const pageEnds = new WeakMap<MessagePort, MessagePort>();
@@ -1636,26 +1631,24 @@ describe.each(PAGE_FORMS)("the page's WebSocket (%s)", (_form, form) => {
       // A browser's own goes on counting what is sent after close(), too.
       expect(socket.bufferedAmount).toBe(0);
     });
-    // The fault recorded with the script when it was made a module (preview-parts.test.ts): a message is handed
-    // over a moment after send() returns, and only if the socket is still open then. So send("x") followed by
-    // close() drops the message: the page sees nothing wrong, the server never gets it. A browser sends what was
-    // given to send() before its goodbye. It breaks every "say one last thing and close": a final save, a "leave"
-    // or "unsubscribe" message, a request sent by code that closes when done. Seen in Chrome too
-    // (npm run check:ws), and against a real server in preview-ws-end-to-end.test.ts.
+    // What is given to send() while the socket is open is sent, and the goodbye of a close() that follows at once
+    // is said after it, as by a browser: a final save, a "leave" or "unsubscribe", a request of code that closes
+    // when it is done. Against a real server in preview-ws-end-to-end.test.ts, and beside Chrome's own in the
+    // check in a browser (npm run check:ws).
     for (const [kind, data] of [["text", "last"], ["bytes", enc("last")], ["a Blob", new Blob(["last"])]] as const) {
-      fault(`hands ${kind} sent just before close() to the editor, before the goodbye`, async () => {
+      it(`hands ${kind} sent just before close() to the editor, before the goodbye`, async () => {
         const p = pageAt();
         const { socket, port } = await openOf(p);
         const got = heard(port);
         socket.send(data);
         socket.close();
-        await got.until(1);
+        await got.until(2);
         await settle();
-        expect(got.got.map((m) => (m as { type: string }).type)).toEqual(["send", "close"]);
+        expect(got.got).toEqual([{ type: "send", data: typeof data === "string" ? data : enc("last").buffer }, { type: "close", code: 1000, reason: "" }]);
       });
     }
-    fault("hands over what was sent before the editor's close arrived, when the page closes in the same turn", async () => {
-      // The same fault from the other side: sent in the open handler, closed in the open handler.
+    it("hands over what was sent before the editor's close arrived, when the page closes in the same turn", async () => {
+      // Sent in the open handler, closed in the open handler.
       const p = pageAt();
       const { socket, port } = socketOf(p);
       const got = heard(port);
@@ -1664,9 +1657,134 @@ describe.each(PAGE_FORMS)("the page's WebSocket (%s)", (_form, form) => {
         socket.close(1000);
       };
       port.postMessage({ type: "open", protocol: "" });
-      await got.until(1);
+      await got.until(2);
       await settle();
       expect(got.got).toEqual([{ type: "send", data: "hello and goodbye" }, { type: "close", code: 1000, reason: "" }]);
+    });
+    it("hands over every kind sent just before close() in the order sent, a Blob in its place, and the goodbye last", async () => {
+      const p = pageAt();
+      const { socket, port } = await openOf(p);
+      const got = heard(port);
+      const bytes = enc("0123456789");
+      const sent = ["first", bytes.buffer, new Blob(["a blob"]), "after the blob", bytes.subarray(2, 5), new DataView(bytes.buffer, 7, 2), new Blob([]), "", "last"];
+      for (const data of sent) socket.send(data);
+      socket.close(3000, "all said");
+      socket.send("too late");
+      await got.until(sent.length + 1);
+      await settle();
+      expect(got.got).toEqual([
+        ...["first", enc("0123456789").buffer, enc("a blob").buffer, "after the blob", enc("234").buffer, enc("78").buffer, new ArrayBuffer(0), "", "last"].map((data) => ({ type: "send", data })),
+        { type: "close", code: 3000, reason: "all said" },
+      ]);
+      for (const m of got.got) expect(checkSocketUp(m)).not.toBeNull();
+      // The page's own bytes are as they were: the editor was given copies.
+      expect([bytes.byteLength, new TextDecoder().decode(bytes)]).toEqual([10, "0123456789"]);
+    });
+    it("hands over a thousand messages sent just before close(), in order, and the goodbye after them", async () => {
+      const p = pageAt();
+      const { socket, port } = await openOf(p);
+      const got = heard(port);
+      for (let i = 0; i < 1000; i++) socket.send(i % 7 === 6 ? new Blob([`b${i}`]) : i % 5 === 4 ? enc(`v${i}`) : `m${i}`);
+      socket.close(1000);
+      await got.until(1001);
+      await settle();
+      const shown = (got.got as { type: string; data?: string | ArrayBuffer }[]).map((m) => (m.type !== "send" ? m.type : typeof m.data === "string" ? m.data : new TextDecoder().decode(m.data)));
+      expect(shown).toEqual([...Array.from({ length: 1000 }, (_, i) => (i % 7 === 6 ? `b${i}` : i % 5 === 4 ? `v${i}` : `m${i}`)), "close"]);
+    });
+    it("hands text and bytes over at once when nothing waits, and after a Blob that is still being read when one does", async () => {
+      const p = pageAt();
+      const { socket, port } = await openOf(p);
+      const got = heard(port);
+      let read!: (bytes: ArrayBuffer) => void;
+      const slow = Object.assign(new Blob(["slow"]), { arrayBuffer: () => new Promise<ArrayBuffer>((resolve) => (read = resolve)) });
+      socket.send("before the blob");
+      socket.send(slow);
+      socket.send("after the blob");
+      socket.close(3000, "after all of it");
+      await settle();
+      // Only what was sent before the Blob has gone: the rest, and the goodbye, wait for it.
+      expect(got.got).toEqual([{ type: "send", data: "before the blob" }]);
+      expect(socket.readyState).toBe(2);
+      read(enc("slow").buffer as ArrayBuffer);
+      await got.until(4);
+      await settle();
+      expect(got.got.slice(1)).toEqual([{ type: "send", data: enc("slow").buffer }, { type: "send", data: "after the blob" }, { type: "close", code: 3000, reason: "after all of it" }]);
+    });
+    it("says the goodbye of a close() that follows a Blob that cannot be read, and sends what was sent around it", async () => {
+      const p = pageAt();
+      const { socket, port } = await openOf(p);
+      const got = heard(port);
+      const broken = Object.assign(new Blob(["x"]), { arrayBuffer: () => Promise.reject(new Error("gone")) });
+      socket.send("before");
+      socket.send(broken);
+      socket.send("after");
+      socket.close(1000);
+      await got.until(3);
+      await settle();
+      expect(got.got).toEqual([{ type: "send", data: "before" }, { type: "send", data: "after" }, { type: "close", code: 1000, reason: "" }]);
+    });
+    it("sends nothing of what is given after close(), while closing and when closed, and throws nothing", async () => {
+      const p = pageAt();
+      const { socket, port } = await openOf(p);
+      const got = heard(port);
+      const late = () => ["late", enc("late"), enc("late").buffer, new Blob(["late"]), 5].map((data) => thrown(() => socket.send(data as never)));
+      socket.send("in time");
+      socket.close(1000);
+      expect([socket.readyState, late()]).toEqual([2, [null, null, null, null, null]]);
+      await got.until(2);
+      port.postMessage({ type: "close", code: 1000, reason: "", clean: true });
+      await once(socket, "close");
+      expect([socket.readyState, late()]).toEqual([3, [null, null, null, null, null]]);
+      await settle();
+      expect(got.got).toEqual([{ type: "send", data: "in time" }, { type: "close", code: 1000, reason: "" }]);
+    });
+    it("says the goodbye with no code only after what was sent, to an editor's side that takes it, and 1000 to one from before", async () => {
+      for (const [features, goodbye] of [[["close-no-code"], { type: "close" }], [undefined, { type: "close", code: 1000, reason: "" }]] as const) {
+        const p = pageAt();
+        const { socket, port } = socketOf(p);
+        const got = heard(port);
+        port.postMessage({ type: "open", protocol: "", features });
+        await once(socket, "open");
+        socket.send(new Blob(["a blob"]));
+        socket.send("text");
+        socket.close();
+        await got.until(3);
+        await settle();
+        expect(got.got).toEqual([{ type: "send", data: enc("a blob").buffer }, { type: "send", data: "text" }, goodbye]);
+      }
+    });
+    it("drops what still waits for a Blob when the editor's side ends the socket first, and tells the page only that close", async () => {
+      const p = pageAt();
+      const { socket, port } = await openOf(p);
+      const got = heard(port);
+      const seen = told(socket);
+      let read!: (bytes: ArrayBuffer) => void;
+      const slow = Object.assign(new Blob(["slow"]), { arrayBuffer: () => new Promise<ArrayBuffer>((resolve) => (read = resolve)) });
+      socket.send(slow);
+      socket.send("behind the blob");
+      // The server said goodbye first: the editor's side tells the page so while its messages wait.
+      port.postMessage({ type: "close", code: 3000, reason: "the server's", clean: true });
+      await once(socket, "close");
+      expect(thrown(() => socket.send("when closed"))).toBeNull();
+      expect(thrown(() => socket.close())).toBeNull();
+      read(enc("slow").buffer as ArrayBuffer);
+      await settle();
+      expect([got.got, seen, socket.readyState]).toEqual([[], ['close 3000 "the server\'s" true (state 3)'], 3]);
+    });
+    it("gives the editor a copy of a page's bytes, also when close() follows at once: the page's own are not taken from it", async () => {
+      const p = pageAt();
+      const { socket, port } = await openOf(p);
+      const got = heard(port);
+      const buffer = enc("the page's").buffer as ArrayBuffer;
+      const view = new Uint8Array(buffer, 4, 4);
+      socket.send(buffer);
+      socket.send(view);
+      socket.close();
+      // Still the page's, whole and unchanged, and it may go on writing to them.
+      expect([buffer.byteLength, view.byteLength, new TextDecoder().decode(buffer)]).toEqual([10, 4, "the page's"]);
+      view[0] = 33;
+      await got.until(3);
+      expect(got.got.slice(0, 2)).toEqual([{ type: "send", data: enc("the page's").buffer }, { type: "send", data: enc("page").buffer }]);
     });
   });
 
@@ -2134,6 +2252,30 @@ describe.each(PAGE_FORMS)("the page's WebSocket (%s)", (_form, form) => {
       expect(heardOf.map((h) => h.got)).toEqual([[{ type: "close", code: 1000, reason: "" }], [{ type: "close", code: 1000, reason: "" }], [{ type: "close", code: 3000, reason: "its own goodbye" }]]);
       for (const h of heardOf) for (const m of h.got) expect(checkSocketUp(m)).not.toBeNull();
       // A second leaving finds nothing to do.
+      expect(kept(p)).toEqual([]);
+    });
+    it("says goodbye with 1000 for a socket whose own goodbye still waits for a Blob to be read, and sends nothing of what waits", async () => {
+      const p = pageAt();
+      const { socket, port } = await openOf(p);
+      const got = heard(port);
+      const gone = new Promise((resolve) => port.addEventListener("close", resolve));
+      let read!: (bytes: ArrayBuffer) => void;
+      const slow = Object.assign(new Blob(["slow"]), { arrayBuffer: () => new Promise<ArrayBuffer>((resolve) => (read = resolve)) });
+      socket.send(slow);
+      socket.send("behind the blob");
+      socket.close(3000, "its own goodbye");
+      await settle();
+      expect(got.got).toEqual([]);
+      // What a browser sends of such a socket when its page goes away, a page cannot know. Here the editor's side is
+      // told a goodbye, so that it lets the socket go, and the Blob that was not read in time is not sent.
+      expect(thrown(() => p.listeners.get("pagehide")!({} as never))).toBeNull();
+      await gone;
+      expect(got.got).toEqual([{ type: "close", code: 1000, reason: "" }]);
+      expect(checkSocketUp(got.got[0])).not.toBeNull();
+      // The Blob read at last changes nothing, and nothing is thrown.
+      read(enc("slow").buffer as ArrayBuffer);
+      await settle();
+      expect([got.got.length, socket.readyState]).toEqual([1, 2]);
       expect(kept(p)).toEqual([]);
     });
     it("does not tell the page: its sockets say what they said, and a page that is kept and shown again has sockets that go nowhere", async () => {

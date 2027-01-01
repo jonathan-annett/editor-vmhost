@@ -610,11 +610,7 @@ describe.each(FORMS)("the script of a page of the box (%s)", (_form, form) => {
     expect(got[1]).toEqual({ type: "close", code: 3000, reason: "done" });
     expect(checkSocketUp(got[1])).not.toBeNull();
   });
-  // A fault of the script as it is served today, kept as it is here (this change moves code and
-  // changes no behaviour): a message is handed over a moment after send() returns, and only if the
-  // socket is still open then, so one sent just before close() is dropped. When that is put right
-  // this test passes, and "fails" comes off.
-  it.fails("delivers a message sent just before close()", async () => {
+  it("delivers a message sent just before close()", async () => {
     const p = pageWindow();
     const { socket, port } = socketOf(p);
     const got = heard(port);

@@ -205,6 +205,25 @@ export const behaviours = {
   "/tally": (conn) => ({
     close: () => conn.close(4000 + conn.got.length, conn.got.join(",").slice(0, 120)),
   }),
+  // Answers the client's goodbye with all it got before it and the goodbye itself: 4000, and for a reason the number
+  // of messages, a sum over them that changes with any byte of any of them, with their kinds and with their order
+  // (as `summed` in ws-scenarios.mjs), and the code and reason it was told. With `greet`, it first says hello.
+  "/sum": (conn, query) => {
+    let n = 0;
+    let h = 0x811c9dc5;
+    const add = (byte) => void (h = Math.imul(h ^ byte, 0x01000193) >>> 0);
+    if (query.has("greet")) conn.text("hello");
+    return {
+      message: (data, binary) => {
+        const bytes = binary ? data : Buffer.from(data);
+        n++;
+        add(binary ? 98 : 116);
+        for (const byte of [bytes.length & 0xff, (bytes.length >>> 8) & 0xff, (bytes.length >>> 16) & 0xff, bytes.length >>> 24]) add(byte);
+        for (let i = 0; i < bytes.length; i++) add(bytes[i]);
+      },
+      close: (code, reason) => conn.close(4000, `${n} #${h.toString(16)}, ${code === undefined ? "no code" : `code ${code} "${reason}"`}`),
+    };
+  },
   // Answers the client's goodbye with what it was told: 4000, and for a reason the code and the reason it got, or that there was none.
   "/told": (conn) => ({
     close: (code, reason) => conn.close(4000, code === undefined ? "no code" : `code ${code}, reason "${reason}"`),
