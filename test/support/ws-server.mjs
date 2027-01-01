@@ -173,10 +173,14 @@ export function connection(socket, on = {}) {
   return conn;
 }
 
-/** Answers a WebSocket's opening request as a server should. `protocol` is the subprotocol chosen, if any. */
-export function accept(req, socket, protocol) {
+/**
+ * Answers a WebSocket's opening request as a server should. `protocol` is the subprotocol chosen, if any. `said` is
+ * for an answer no server should give: each of its entries is one more line that names a subprotocol, as it is given.
+ */
+export function accept(req, socket, protocol, said = []) {
   const lines = ["HTTP/1.1 101 Switching Protocols", "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Accept: ${acceptOf(req.headers["sec-websocket-key"])}`];
   if (protocol) lines.push(`Sec-WebSocket-Protocol: ${protocol}`);
+  for (const value of said) lines.push(`Sec-WebSocket-Protocol:${value}`);
   socket.write(lines.join("\r\n") + "\r\n\r\n");
 }
 
@@ -194,11 +198,39 @@ const echo = (conn) => ({
  */
 export const behaviours = {
   "/echo": (conn) => echo(conn),
+  // As /echo, but the opening request is answered only after a while (`ms`, 300 if not said): for a client that
+  // does not wait for the answer. A client that has gone by then is not answered.
+  "/slow": (conn) => echo(conn),
   // Answers the client's goodbye with what it got before it: 4000 and the number of messages, and what they were.
   "/tally": (conn) => ({
     close: () => conn.close(4000 + conn.got.length, conn.got.join(",").slice(0, 120)),
   }),
-  // Chooses the subprotocol named (offered or not), and says which were offered.
+  // Answers the client's goodbye with all it got before it and the goodbye itself: 4000, and for a reason the number
+  // of messages, a sum over them that changes with any byte of any of them, with their kinds and with their order
+  // (as `summed` in ws-scenarios.mjs), and the code and reason it was told. With `greet`, it first says hello.
+  "/sum": (conn, query) => {
+    let n = 0;
+    let h = 0x811c9dc5;
+    const add = (byte) => void (h = Math.imul(h ^ byte, 0x01000193) >>> 0);
+    if (query.has("greet")) conn.text("hello");
+    return {
+      message: (data, binary) => {
+        const bytes = binary ? data : Buffer.from(data);
+        n++;
+        add(binary ? 98 : 116);
+        for (const byte of [bytes.length & 0xff, (bytes.length >>> 8) & 0xff, (bytes.length >>> 16) & 0xff, bytes.length >>> 24]) add(byte);
+        for (let i = 0; i < bytes.length; i++) add(bytes[i]);
+      },
+      close: (code, reason) => conn.close(4000, `${n} #${h.toString(16)}, ${code === undefined ? "no code" : `code ${code} "${reason}"`}`),
+    };
+  },
+  // Answers the client's goodbye with what it was told: 4000, and for a reason the code and the reason it got, or that there was none.
+  "/told": (conn) => ({
+    close: (code, reason) => conn.close(4000, code === undefined ? "no code" : `code ${code}, reason "${reason}"`),
+  }),
+  // Chooses the subprotocol named (offered or not), and says which were offered. `pick` is the one chosen, in a line
+  // as a server writes it. Each `say` is a line that names a subprotocol with exactly what follows its colon: for a
+  // line with nothing in it, one with spaces around the name, a list in one line, or more lines than one.
   "/protocol": (conn, query, req) => {
     conn.text(`offered:${req.headers["sec-websocket-protocol"] ?? ""}`);
     return echo(conn);
@@ -208,11 +240,24 @@ export const behaviours = {
     conn.close(query.has("code") ? Number(query.get("code")) : undefined, query.get("reason") ?? "");
     return {};
   },
-  // Ends the connection with no goodbye: at once, or at the first message; or resets it.
+  // Ends the connection with no goodbye: at once, or at the first message, or at the client's goodbye, or in the
+  // middle of a frame; or resets it.
   "/drop": (conn, query) => {
     if (query.get("after") === "message") return { message: () => conn.drop() };
-    if (query.get("how") === "reset") conn.socket.resetAndDestroy();
-    else conn.drop();
+    if (query.get("after") === "close") return { close: () => conn.drop() };
+    if (query.get("at") === "frame") {
+      // The head of a text of five bytes, and two of them.
+      conn.raw(Buffer.from([0x81, 5, 65, 66]));
+      conn.socket.end();
+      return {};
+    }
+    // A reset can take with it what the client has not read yet, the handshake's answer too: the client is seen to
+    // have that, by its answer to a ping, before the connection is reset.
+    if (query.get("how") === "reset") {
+      conn.ping("before the reset");
+      return { pong: () => conn.socket.resetAndDestroy() };
+    }
+    conn.drop();
     return {};
   },
   // Hears the client's goodbye and says nothing.
@@ -242,13 +287,29 @@ export const behaviours = {
     conn.binary(pattern(Number(query.get("bytes"))));
     return echo(conn);
   },
-  // A frame no server may send.
+  // A frame no server may send: at once, or at the first message, or at the client's goodbye (which is then answered as well).
   "/bad": (conn, query) => {
-    const kind = query.get("frame");
-    if (kind === "reserved") conn.raw(serverFrame(0xc1, "x"));
-    else if (kind === "utf8") conn.raw(serverFrame(0x81, Buffer.from([0xff, 0xfe])));
-    else if (kind === "masked") conn.raw(Buffer.from([0x81, 0x81, 0, 0, 0, 0, 65]));
-    else if (kind === "opcode") conn.raw(serverFrame(0x83, "x"));
+    const frame = {
+      reserved: serverFrame(0xc1, "x"),
+      utf8: serverFrame(0x81, Buffer.from([0xff, 0xfe])),
+      masked: Buffer.from([0x81, 0x81, 0, 0, 0, 0, 65]),
+      opcode: serverFrame(0x83, "x"),
+      // A continuation with nothing to continue, and a new message begun before the last ended.
+      continuation: serverFrame(0x80, "x"),
+      interleaved: Buffer.concat([serverFrame(0x01, "a"), serverFrame(0x81, "b")]),
+      // A message in pieces whose whole is not UTF-8, though its first piece is.
+      "utf8-pieces": Buffer.concat([serverFrame(0x01, "a"), serverFrame(0x80, Buffer.from([0xff]))]),
+      // A ping in pieces, and one longer than a control frame may be.
+      "ping-pieces": serverFrame(0x09, "x"),
+      "ping-long": serverFrame(0x89, "x".repeat(126)),
+      // A goodbye with half a code, and one whose reason is not UTF-8.
+      "close-short": serverFrame(0x88, Buffer.from([3])),
+      "close-utf8": serverFrame(0x88, Buffer.from([0x03, 0xe8, 0xff, 0xfe])),
+    }[query.get("frame")];
+    const bad = () => frame && conn.raw(frame);
+    if (query.get("when") === "message") return { message: bad };
+    if (query.get("when") === "close") return { close: (code, reason) => (bad(), conn.close(code, reason)) };
+    bad();
     return {};
   },
 };
@@ -286,17 +347,24 @@ export async function wsServer(pages = (req, res) => void res.writeHead(404).end
     if (refuse) return refuse(req, socket);
     const behave = behaviours[url.pathname];
     if (!behave) return socket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-    accept(req, socket, url.searchParams.get("pick"));
-    const on = {};
-    const conn = connection(socket, on);
-    conn.path = req.url;
-    conn.origin = req.headers.origin ?? null;
-    live.add(conn);
-    const end = () => {
-      live.delete(conn);
-      ended.push({ path: req.url, goodbye: conn.closeCode === undefined ? "none" : (conn.closeCode ?? "no code") });
+    const open = () => {
+      if (socket.destroyed) return;
+      accept(req, socket, url.searchParams.get("pick"), url.searchParams.getAll("say"));
+      const on = {};
+      const conn = connection(socket, on);
+      conn.path = req.url;
+      conn.origin = req.headers.origin ?? null;
+      live.add(conn);
+      const end = () => {
+        live.delete(conn);
+        ended.push({ path: req.url, goodbye: conn.closeCode === undefined ? "none" : (conn.closeCode ?? "no code") });
+      };
+      Object.assign(on, behave(conn, url.searchParams, req), { end });
     };
-    Object.assign(on, behave(conn, url.searchParams, req), { end });
+    if (url.pathname !== "/slow") return open();
+    // A client that ends its side while it waits has gone.
+    socket.on("end", () => socket.destroy());
+    setTimeout(open, Number(url.searchParams.get("ms") ?? 300));
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const port = server.address().port;

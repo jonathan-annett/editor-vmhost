@@ -2,7 +2,7 @@
 // preview origin, and the answering of what it asks for. It knows nothing
 // of Linux: it is given a function that fetches from the box.
 
-import { BRIDGE_PATH, MAX_SOCKETS, MAX_SOCKET_MESSAGE, boxUrl, checkLook, checkRequest, checkSocket, checkSocketUp, previewLocation, type PreviewLook, type PreviewReply, type SocketDown } from "./protocol.js";
+import { BRIDGE_PATH, MAX_SOCKETS, MAX_SOCKET_MESSAGE, SOCKET_FEATURES, boxUrl, checkLook, checkRequest, checkSocket, checkSocketUp, previewLocation, type PreviewLook, type PreviewReply, type SocketDown } from "./protocol.js";
 import { runWebSocket, type ByteDuplex, type Socket } from "./websocket.js";
 
 /** Fetches from the box: `url` is http://localhost:<port>/… as seen from inside it. */
@@ -74,12 +74,21 @@ export async function answer(request: unknown, fetch: BoxFetch | null, reply: (m
 export function serveSocket(request: unknown, connect: BoxConnect | null, down: (message: SocketDown, transfer?: Transferable[]) => void, done: () => void): { up(message: unknown): void; drop(): void } {
   let socket: Socket | null = null;
   let over = false;
-  let waiting: { code: number; reason: string } | null = null;
-  const end = (code: number, reason: string, clean: boolean) => {
+  /** Whether the page was told that the socket is open: from then on there is a WebSocket to say a goodbye on. */
+  let opened = false;
+  // `error` is whether a browser would tell the page an error before this close: for every close that is not
+  // clean but that of a connection that was open and just ended. Only then is anything said of it, and a script
+  // that knows nothing of it tells an error before every close that is not clean, as the first ones did.
+  const end = (code: number, reason: string, clean: boolean, error = !clean) => {
     if (over) return;
     over = true;
-    down({ type: "close", code, reason, clean });
+    down(clean || error ? { type: "close", code, reason, clean } : { type: "close", code, reason, clean, error: false });
     done();
+  };
+  /** Lets the socket go at once, with no goodbye: the connection is ended if there is one, and closed on arrival if not. */
+  const giveUp = () => {
+    if (socket) socket.abort();
+    else end(1006, "", false);
   };
   const req = checkSocket(request);
   if (!req || !connect) {
@@ -95,11 +104,16 @@ export function serveSocket(request: unknown, connect: BoxConnect | null, down: 
           { host: `localhost:${req.port}`, path: req.path, protocols: req.protocols, origin: `http://localhost:${req.port}`, maxMessage: MAX_SOCKET_MESSAGE },
           {
             onOpen: (protocol) => {
-              down({ type: "open", protocol });
-              if (waiting) socket?.close(waiting.code, waiting.reason);
+              opened = true;
+              // The page's script is told what this side takes, so that it sends nothing an older one would refuse.
+              down({ type: "open", protocol, features: [...SOCKET_FEATURES] });
             },
             onMessage: (data) => (typeof data === "string" ? down({ type: "message", data }) : down({ type: "message", data }, [data])),
-            onClose: end,
+            // The client says why it failed a server that broke the protocol, and with which code it told the
+            // server so. A page is told of a failed connection only that it failed, as by a browser: 1006 and
+            // no reason. A message over the bound is the editor's own refusal, and the page is told that. A
+            // connection that was open and ended with no goodbye has not failed: the page is told 1006 and no error.
+            onClose: (code, reason, clean, failed) => (clean || code === 1009 ? end(code, reason, clean) : end(1006, "", false, failed)),
           },
         );
       },
@@ -113,13 +127,15 @@ export function serveSocket(request: unknown, connect: BoxConnect | null, down: 
       // A page that sends what a WebSocket could not is not served further.
       if (!m) return void (socket ? socket.abort() : end(1006, "", false));
       if (m.type === "send") socket?.send(m.data);
-      else if (socket) socket.close(m.code, m.reason);
-      else waiting = m; // closed while connecting: said once it is open, as the RFC wants
+      else if (opened) socket!.close(m.code, m.reason);
+      // A goodbye before the page was told the socket is open: the page gave the attempt up, as a browser's
+      // close() while connecting fails the connection. It is let go at once and its place given back: a
+      // handshake under way is cut off with no goodbye (there is no WebSocket yet to say one on), and a
+      // connection still to come is closed when it arrives, with nothing spoken on it. A script that waits to
+      // be told is told what a browser tells: a close that is not clean, and an error before it.
+      else giveUp();
     },
-    drop() {
-      if (socket) socket.abort();
-      else end(1006, "", false);
-    },
+    drop: giveUp,
   };
 }
 

@@ -9,8 +9,9 @@
 // told when it asks what the preview shows.
 //
 // Only addresses of the box are taken over: this preview's own host (the
-// page's port, or /vm/<port>/…) and localhost:<port>. Any other address gets
-// the browser's own WebSocket, as on any page.
+// page's port, or /vm/<port>/…) and localhost:<port>. Any other address is
+// the browser's to connect to, as on any page: the socket is one of the
+// browser's own, made for the page's class.
 
 import { VM_PATH } from "./ask.js";
 
@@ -22,6 +23,72 @@ export interface PageLogEntry {
 
 const LOCAL = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const TOKEN = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/;
+
+/** A value as text, as Web IDL makes a DOMString: a symbol is none, and what the value's own code throws is let through. */
+const text = (value: unknown): string => `${value as string}`;
+
+/**
+ * The subprotocols, as Web IDL converts (DOMString or sequence<DOMString>): an object that can be gone through is
+ * a list, each entry made text; anything else is one text (5 is "5", null is "null").
+ */
+function offered(protocols: unknown): string[] {
+  if ((typeof protocols !== "object" && typeof protocols !== "function") || protocols === null) return [text(protocols)];
+  const method = (protocols as { [Symbol.iterator]?: unknown })[Symbol.iterator];
+  if (method === undefined || method === null) return [text(protocols)];
+  if (typeof method !== "function") throw new TypeError("The subprotocols cannot be gone through.");
+  const iterator = method.call(protocols);
+  if (Object(iterator) !== iterator) throw new TypeError("The subprotocols cannot be gone through.");
+  const next = iterator.next;
+  const list: string[] = [];
+  for (;;) {
+    const step = next.call(iterator);
+    if (Object(step) !== step) throw new TypeError("The subprotocols cannot be gone through.");
+    if (step.done) return list;
+    list.push(text(step.value));
+  }
+}
+
+/**
+ * A close code, as a browser converts it. The standard gives close() a [Clamp] unsigned short: the code is made a
+ * number as any value is ("3001" is 3001, null is 0, a symbol or a BigInt is a TypeError), no number is 0, and it
+ * is held between 0 and 65535. Web IDL then rounds to the nearest whole number; Chrome, which is the measure
+ * (npm run check:ws), drops the fraction instead (2999.5 is 2999), and so does this.
+ */
+function clamped(code: unknown): number {
+  const x = Math.trunc(Math.min(Math.max(+(code as number), 0), 65535));
+  return Number.isNaN(x) ? 0 : x;
+}
+
+/**
+ * What send() is given, as Web IDL takes it (a Blob, an ArrayBuffer, a view of one, or else text): text and bytes
+ * as they are, anything else made text. Memory that is shared between threads is refused, itself or under a view,
+ * and so is memory that can change its size.
+ */
+function sendable(data: unknown): string | Blob | ArrayBuffer | ArrayBufferView<ArrayBuffer> {
+  if (typeof data === "string" || data instanceof Blob) return data;
+  const view = ArrayBuffer.isView(data);
+  const buffer = view ? data.buffer : data;
+  if (shared(buffer)) throw new TypeError("What is sent must not be memory that is shared.");
+  if (!view && !(data instanceof ArrayBuffer)) return text(data);
+  if ((buffer as ArrayBuffer).resizable) throw new TypeError("What is sent must not be memory that can change its size.");
+  return data as ArrayBuffer | ArrayBufferView<ArrayBuffer>;
+}
+
+/** Whether `buffer` is memory shared between threads. It is asked of the memory itself: a page may have no name for its kind. */
+function shared(buffer: unknown): boolean {
+  try {
+    Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength")!.get!.call(buffer);
+    return false; // an ArrayBuffer
+  } catch {
+    // not an ArrayBuffer
+  }
+  try {
+    new DataView(buffer as ArrayBuffer);
+    return true;
+  } catch {
+    return false; // no memory at all
+  }
+}
 
 /** A value as the console would show it, more or less. */
 export function shown(value: unknown): string {
@@ -97,51 +164,94 @@ export function installPage(win: PageWindow): void {
 
   const Native = win.WebSocket;
   if (!Native) return;
-  const open = new Set<PreviewWebSocket>();
-  type Handler = ((event: Event) => void) | null;
+  // A handler set by name is put among a socket's listeners as the browser does it: not by the page's own
+  // addEventListener, which a page may have changed.
+  const listen = EventTarget.prototype.addEventListener;
+  const unlisten = EventTarget.prototype.removeEventListener;
+  /** The sockets that are not over, each with its goodbye for when the page goes away: a page cannot reach it. */
+  const open = new Map<PreviewWebSocket, () => void>();
+  // The browser's own WebSocket as this script found it: a page has no name for it, so nothing a page changes is there.
+  const theirs: { send: (...given: never[]) => void; close: (...given: never[]) => void } = Native.prototype;
+  /**
+   * The sockets of the page's class that are the browser's own, for an address that is not the box's. Such a socket
+   * has the page's prototype and none of what this class keeps of a socket of the box: whatever is asked of it is
+   * asked of the browser's own attribute or method of that name, with the socket as it is and with exactly what
+   * the page gave. Its events are the browser's, told on the socket itself, and its handlers set by name are the
+   * browser's too. The browser closes it when the page goes away, and keeps it for as long as it would any other.
+   */
+  const browsers = new WeakSet<object>();
+  type Handler = ((event: Event) => unknown) | null;
 
   class PreviewWebSocket extends EventTarget {
-    static CONNECTING = 0;
-    static OPEN = 1;
-    static CLOSING = 2;
-    static CLOSED = 3;
-    static [Symbol.hasInstance](x: unknown): boolean {
-      return x instanceof Native! || Function.prototype[Symbol.hasInstance].call(this, x);
-    }
-
     #port: MessagePort | null = null;
     #state = 0;
     #url = "";
     #protocol = "";
+    /** What was given to send() and is not yet handed to the editor: a Blob that is being read, and whatever was sent after it. */
     #sends: Promise<unknown> = Promise.resolve();
+    /** How many of those there are, the page's goodbye among them. */
+    #waiting = 0;
+    /** The page's goodbye, until it is said to the editor's side: it waits for what was sent before it. */
+    #goodbye: { type: string; code?: number; reason?: string } | null = null;
     #on: Record<string, Handler> = { open: null, message: null, error: null, close: null };
-    binaryType = "blob";
+    #calls: Record<string, (event: Event) => void> = {};
+    #binaryType: "blob" | "arraybuffer" = "blob";
+    /** Whether the editor's side takes a goodbye with no code: it says so when the socket opens, and one from before does not. */
+    #bare = false;
+    /** Whether the page was told that the socket is open: one that never was has failed, however it ends. */
+    #opened = false;
+    /** Whether the page gave the socket up by close() while it was connecting: it is told so by the script, and nothing the editor's side then says is for it. */
+    #gaveUp = false;
 
     constructor(url: string | URL, protocols: string | string[] = []) {
-      const to = boxSocket(url, win.location);
-      // Not the box's: the browser's own, which also reports a bad address as it always does.
-      if (!to) return new Native!(url, protocols) as unknown as PreviewWebSocket;
-      const list = typeof protocols === "string" ? [protocols] : [...protocols].map(String);
+      // An address must be given, whatever it is: undefined is the address "undefined", and none at all is refused.
+      if (arguments.length < 1) throw new TypeError("A WebSocket needs an address.");
+      // The address is made text once, and the browser's own is given the text.
+      const address = text(url);
+      const to = boxSocket(address, win.location);
+      if (!to) {
+        // Not the box's: the browser makes its own socket, at once, for the class the page is making one of, as it
+        // does for a class that extends its WebSocket. What it refuses (a bad address, a fragment, subprotocols that
+        // are not valid, a page that may not connect there) it throws from here, as it always does.
+        const socket = Reflect.construct(Native!, [address, protocols], new.target) as unknown as PreviewWebSocket;
+        // Made for something that has no prototype to give, it has the browser's own, which to a page is this class's.
+        if (Object.getPrototypeOf(socket) === theirs) Object.setPrototypeOf(socket, PreviewWebSocket.prototype);
+        browsers.add(socket);
+        return socket;
+      }
+      const list = offered(protocols);
+      // An address that leads somewhere has a fragment exactly when it has a "#".
+      if (address.includes("#")) throw new DOMException("The address of a WebSocket has no fragment.", "SyntaxError");
       if (list.some((p, i) => !TOKEN.test(p) || list.indexOf(p) !== i)) throw new DOMException("The subprotocols are not valid.", "SyntaxError");
       super();
       this.#url = to.href;
       const worker = win.navigator.serviceWorker?.controller;
       if (!worker) {
-        queueMicrotask(() => this.#closed({ code: 1006, reason: "", clean: false }));
+        // Told from a task, as a browser does: what the page does in this turn of its loop is in place first.
+        const turn = new MessageChannel();
+        turn.port1.onmessage = () => {
+          turn.port1.close();
+          this.#closed({ code: 1006, reason: "", clean: false });
+        };
+        turn.port2.postMessage(null);
         return;
       }
       const { port1, port2 } = new MessageChannel();
       this.#port = port1;
-      open.add(this);
+      open.set(this, () => this.#leave());
       port1.onmessage = ({ data }) => {
+        // Given up while it was connecting: the page is told of that alone, whatever the editor's side says.
+        if (this.#gaveUp) return;
         if (data?.type === "open") {
-          if (this.#state !== 0) return; // closed while it was connecting
+          if (this.#state !== 0) return;
           this.#state = 1;
           this.#protocol = String(data.protocol || "");
+          this.#bare = Array.isArray(data.features) && data.features.includes("close-no-code");
+          this.#opened = true;
           this.dispatchEvent(new Event("open"));
         } else if (data?.type === "message") {
           if (this.#state !== 1) return;
-          const value = typeof data.data === "string" ? data.data : this.binaryType === "arraybuffer" ? data.data : new Blob([data.data]);
+          const value = typeof data.data === "string" ? data.data : this.#binaryType === "arraybuffer" ? data.data : new Blob([data.data]);
           this.dispatchEvent(new MessageEvent("message", { data: value, origin: new URL(this.#url).origin }));
         } else if (data?.type === "close") {
           this.#closed(data);
@@ -150,112 +260,209 @@ export function installPage(win: PageWindow): void {
       worker.postMessage({ type: "preview:socket", socket: { port: to.port, path: to.path, protocols: list } }, [port2]);
     }
 
-    #closed({ code, reason, clean }: { code?: unknown; reason?: unknown; clean?: unknown }): void {
+    /**
+     * The socket is over: the page is told the close, and before it an error if the connection failed. A close
+     * that is not clean is a failure unless the editor's side says there is no error to tell (`error: false`, of a
+     * connection that was open and just ended): one from before it says nothing of it, and nothing but false is
+     * taken for it, so that an error is told, as it was before every close that is not clean. It is taken only
+     * for a socket the page was told is open: one the page closed before that has failed, as a browser's has.
+     */
+    #closed({ code, reason, clean, error }: { code?: unknown; reason?: unknown; clean?: unknown; error?: unknown }): void {
       if (this.#state === 3) return;
       this.#state = 3;
       this.#port?.close();
       open.delete(this);
-      if (!clean) this.dispatchEvent(new Event("error"));
+      if (!clean && !(error === false && this.#opened)) this.dispatchEvent(new Event("error"));
       this.dispatchEvent(new CloseEvent("close", { code: Number(code) || 1006, reason: String(reason || ""), wasClean: !!clean }));
     }
 
     get url(): string {
-      return this.#url;
+      return browsers.has(this) ? Reflect.get(theirs, "url", this) : this.#url;
     }
     get readyState(): number {
-      return this.#state;
+      return browsers.has(this) ? Reflect.get(theirs, "readyState", this) : this.#state;
     }
     get protocol(): string {
-      return this.#protocol;
+      return browsers.has(this) ? Reflect.get(theirs, "protocol", this) : this.#protocol;
     }
     get extensions(): string {
-      return "";
+      return browsers.has(this) ? Reflect.get(theirs, "extensions", this) : "";
     }
     get bufferedAmount(): number {
-      return 0;
+      return browsers.has(this) ? Reflect.get(theirs, "bufferedAmount", this) : 0;
     }
-    get CONNECTING(): number {
-      return 0;
+    get binaryType(): string {
+      return browsers.has(this) ? Reflect.get(theirs, "binaryType", this) : this.#binaryType;
     }
-    get OPEN(): number {
-      return 1;
-    }
-    get CLOSING(): number {
-      return 2;
-    }
-    get CLOSED(): number {
-      return 3;
+    set binaryType(value: unknown) {
+      if (browsers.has(this)) {
+        Reflect.set(theirs, "binaryType", value, this);
+        return;
+      }
+      if (!(#state in this)) throw new TypeError("Illegal invocation");
+      // An attribute of an enumeration: the value is made text, and one that is neither of the two is ignored.
+      const kind = text(value);
+      if (kind === "blob" || kind === "arraybuffer") this.#binaryType = kind;
     }
 
-    send(data: unknown): void {
+    send(given: unknown): void {
+      if (browsers.has(this)) return void Reflect.apply(theirs.send, this, arguments);
+      if (!(#state in this)) throw new TypeError("Illegal invocation");
+      // Something must be given, whatever it is: undefined is the text "undefined", and nothing at all is refused.
+      if (arguments.length < 1) throw new TypeError("send() needs something to send.");
+      // What is given is converted, and refused if it cannot be sent, before the socket's state is looked at.
+      const data = sendable(given);
       if (this.#state === 0) throw new DOMException("The WebSocket is still connecting.", "InvalidStateError");
       if (this.#state !== 1) return;
-      let bytes: string | ArrayBuffer | Promise<ArrayBuffer>;
-      if (typeof data === "string") bytes = data;
-      else if (data instanceof Blob) bytes = data.arrayBuffer();
-      else if (data instanceof ArrayBuffer) bytes = data.slice(0);
-      else if (ArrayBuffer.isView(data)) bytes = (data.buffer as ArrayBuffer).slice(data.byteOffset, data.byteOffset + data.byteLength);
-      else bytes = String(data);
-      // In order, also when a Blob has to be read first.
-      this.#sends = this.#sends
-        .then(() => bytes)
-        .then((value) => {
-          if (this.#state === 1) this.#port!.postMessage({ type: "send", data: value }, typeof value === "string" ? [] : [value]);
-        })
-        .catch(() => {});
+      // Whether it is sent was decided here, while the socket is open: a close() that follows does not take it back.
+      if (data instanceof Blob) return this.#later(data.arrayBuffer(), (value) => this.#hand(value));
+      // The page keeps its own bytes: the editor is given a copy.
+      const value = typeof data === "string" ? data : data instanceof ArrayBuffer ? data.slice(0) : data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+      // Handed over at once, unless a Blob sent before it is still being read: then after it, to keep the order.
+      if (this.#waiting) this.#later(value, (value) => this.#hand(value));
+      else this.#hand(value);
     }
 
-    close(code?: number, reason?: string): void {
-      if (code !== undefined && !(code === 1000 || (Number.isInteger(code) && code >= 3000 && code <= 4999))) {
+    /** Hands one message to the editor's side. A socket that is over by now has nowhere to send it: it is dropped, as by a browser. */
+    #hand(value: string | ArrayBuffer): void {
+      if (this.#state !== 3) this.#port!.postMessage({ type: "send", data: value }, typeof value === "string" ? [] : [value]);
+    }
+
+    /** Does `then` with `what`, once it is there, after everything that waits already. What cannot be had (a Blob that cannot be read) is dropped. */
+    #later<T>(what: T | Promise<T>, then: (value: T) => void): void {
+      this.#waiting++;
+      this.#sends = this.#sends
+        .then(() => what)
+        .then(then)
+        .catch(() => {})
+        .then(() => void this.#waiting--);
+    }
+
+    /** Says the page's goodbye to the editor's side, once. */
+    #bye(): void {
+      const said = this.#goodbye;
+      this.#goodbye = null;
+      if (said) this.#port?.postMessage(said);
+    }
+
+    // Neither argument is needed: close.length is 0, as the browser's own.
+    close(code: number | undefined = undefined, reason: string | undefined = undefined): void {
+      if (browsers.has(this)) return void Reflect.apply(theirs.close, this, arguments);
+      if (!(#state in this)) throw new TypeError("Illegal invocation");
+      // Both are converted before either is judged, the code first.
+      const given = code === undefined ? undefined : clamped(code);
+      const why = reason === undefined ? "" : text(reason);
+      if (given !== undefined && !(given === 1000 || (given >= 3000 && given <= 4999))) {
         throw new DOMException("The close code must be 1000, or between 3000 and 4999.", "InvalidAccessError");
       }
-      const why = reason === undefined ? "" : String(reason);
       if (new TextEncoder().encode(why).length > 123) throw new DOMException("The close reason is too long.", "SyntaxError");
       if (this.#state >= 2) return;
+      const connecting = this.#state === 0;
       this.#state = 2;
-      // After what was sent before it.
-      this.#sends = this.#sends.then(() => this.#port?.postMessage({ type: "close", code: code ?? 1000, reason: why }));
+      // With neither a code nor a reason the goodbye has no code, as a browser's. An editor's side that did not say it
+      // takes that would drop the socket, and one cannot have said so while the socket is connecting: it is told 1000.
+      const said = given === undefined && reason === undefined && this.#bare ? { type: "close" } : { type: "close", code: given ?? 1000, reason: why };
+      // After everything that was sent before it: at once, unless some of that still waits to be handed over.
+      this.#goodbye = said;
+      if (this.#waiting) this.#later(null, () => this.#bye());
+      else this.#bye();
+      // A socket closed while it is connecting has failed, as a browser's: the page is told an error and a close
+      // with 1006 from a task, by the script itself and whatever the server does, and never that it is open. The
+      // goodbye above is for the editor's side, which lets the attempt go; its port is let go once the page is told.
+      // (With no service worker in charge there is no port, and the socket's own task tells the page.)
+      if (!connecting || !this.#port) return;
+      this.#gaveUp = true;
+      const turn = new MessageChannel();
+      turn.port1.onmessage = () => {
+        turn.port1.close();
+        this.#closed({ code: 1006, reason: "", clean: false });
+      };
+      turn.port2.postMessage(null);
     }
 
     /** The page is going away: say goodbye for it, as a browser would. */
-    _leave(): void {
-      if (this.#state < 2) this.#port?.postMessage({ type: "close", code: 1000, reason: "" });
+    #leave(): void {
+      // Also for a socket whose own goodbye still waits for a Blob to be read: what waits is not sent any more.
+      if (this.#state < 2 || this.#goodbye) this.#port?.postMessage({ type: "close", code: 1000, reason: "" });
+      this.#goodbye = null;
       this.#port?.close();
     }
 
-    #handler(type: string, fn: unknown): void {
-      if (this.#on[type]) this.removeEventListener(type, this.#on[type]);
-      this.#on[type] = typeof fn === "function" ? (fn as Handler) : null;
-      if (this.#on[type]) this.addEventListener(type, this.#on[type]);
+    /**
+     * Sets the handler of an event, as a browser does (the standard's event handler attributes, and Chrome, which
+     * is the measure: npm run check:ws). The handler is no listener of the page's: one listener of the socket's
+     * own stands for it among the page's, and calls whatever the handler is by then. That listener is added when a
+     * handler is set where there was none, which is the handler's place among the listeners; another handler set
+     * in its stead has the same place; and it is taken off when the handler is set to none (a handler set after
+     * that is the last, as in Chrome: the standard would give it its old place). Any object is kept as the
+     * handler and holds its place, and only a function is ever called; anything else is none.
+     */
+    #handler(type: string, value: unknown): void {
+      const was = this.#on[type]!;
+      const now = Object(value) === value ? (value as Handler) : null;
+      this.#on[type] = now;
+      if (was === null && now !== null) {
+        listen.call(
+          this,
+          type,
+          (this.#calls[type] ??= (event) => {
+            const fn = this.#on[type];
+            // What the handler throws is let through: it is told like what any listener throws.
+            if (typeof fn === "function" && Reflect.apply(fn, this, [event]) === false) event.preventDefault();
+          }),
+        );
+      } else if (was !== null && now === null) unlisten.call(this, type, this.#calls[type]!);
     }
     get onopen(): Handler {
-      return this.#on.open!;
+      return browsers.has(this) ? Reflect.get(theirs, "onopen", this) : this.#on.open!;
     }
     set onopen(fn: Handler) {
-      this.#handler("open", fn);
+      if (browsers.has(this)) Reflect.set(theirs, "onopen", fn, this);
+      else this.#handler("open", fn);
     }
     get onmessage(): Handler {
-      return this.#on.message!;
+      return browsers.has(this) ? Reflect.get(theirs, "onmessage", this) : this.#on.message!;
     }
     set onmessage(fn: Handler) {
-      this.#handler("message", fn);
+      if (browsers.has(this)) Reflect.set(theirs, "onmessage", fn, this);
+      else this.#handler("message", fn);
     }
     get onerror(): Handler {
-      return this.#on.error!;
+      return browsers.has(this) ? Reflect.get(theirs, "onerror", this) : this.#on.error!;
     }
     set onerror(fn: Handler) {
-      this.#handler("error", fn);
+      if (browsers.has(this)) Reflect.set(theirs, "onerror", fn, this);
+      else this.#handler("error", fn);
     }
     get onclose(): Handler {
-      return this.#on.close!;
+      return browsers.has(this) ? Reflect.get(theirs, "onclose", this) : this.#on.close!;
     }
     set onclose(fn: Handler) {
-      this.#handler("close", fn);
+      if (browsers.has(this)) Reflect.set(theirs, "onclose", fn, this);
+      else this.#handler("close", fn);
     }
   }
 
+  // To a script that examines it, the class is the browser's own as far as a script can make it: its name, what a
+  // socket says it is, and its attributes, constants and methods as Web IDL makes them, enumerable and in the
+  // browser's order, the constants fixed on the class and on its prototype.
+  const proto = PreviewWebSocket.prototype as unknown as Record<string, unknown>;
+  const again = (name: string) => {
+    const made = Object.getOwnPropertyDescriptor(proto, name);
+    delete proto[name];
+    Object.defineProperty(proto, name, { ...made, enumerable: true });
+  };
+  for (const name of ["url", "readyState", "bufferedAmount", "onopen", "onerror", "onclose", "extensions", "protocol", "onmessage", "binaryType"]) again(name);
+  for (const [name, value] of [["CONNECTING", 0], ["OPEN", 1], ["CLOSING", 2], ["CLOSED", 3]] as const) {
+    Object.defineProperty(PreviewWebSocket, name, { value, enumerable: true });
+    Object.defineProperty(proto, name, { value, enumerable: true });
+  }
+  for (const name of ["close", "send"]) again(name);
+  Object.defineProperty(proto, Symbol.toStringTag, { value: "WebSocket", configurable: true });
+  Object.defineProperty(PreviewWebSocket, "name", { value: "WebSocket", configurable: true });
+
   win.addEventListener("pagehide", () => {
-    for (const socket of open) socket._leave();
+    for (const leave of open.values()) leave();
     open.clear();
   });
   win.WebSocket = PreviewWebSocket as unknown as typeof WebSocket;

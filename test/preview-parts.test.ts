@@ -386,11 +386,16 @@ function pageWindow(at = "https://preview.example/vm/8000/app/", controlled = tr
   const listeners = new Map<string, (event: never) => void>();
   const printed: unknown[][] = [];
   const posted: { message: { type: string; socket: unknown }; port: MessagePort }[] = [];
-  class Native {
-    constructor(
-      readonly url: unknown,
-      readonly protocols: unknown,
-    ) {}
+  const natives: { socket: object; url: unknown; protocols: unknown; sent: unknown[] }[] = [];
+  /** The browser's own WebSocket: made for whatever class it is asked for, it notes how it was made and what is sent on it. */
+  class Native extends EventTarget {
+    constructor(url: unknown, protocols: unknown) {
+      super();
+      natives.push({ socket: this, url, protocols, sent: [] });
+    }
+    send(data: unknown): void {
+      natives.find((n) => n.socket === this)!.sent.push(data);
+    }
   }
   const print = (...parts: unknown[]) => void printed.push(parts);
   const win = {
@@ -401,7 +406,7 @@ function pageWindow(at = "https://preview.example/vm/8000/app/", controlled = tr
     WebSocket: Native,
   } as unknown as PageWindow & { WebSocket: new (url: unknown, protocols?: unknown) => WebSocket; __previewLog: PageLogEntry[] };
   scripts.page(win);
-  return { win, listeners, printed, posted, Native };
+  return { win, listeners, printed, posted, Native, natives };
 }
 const events = (socket: WebSocket) => {
   const seen: string[] = [];
@@ -500,12 +505,20 @@ describe.each(FORMS)("the script of a page of the box (%s)", (_form, form) => {
   });
   it("leaves every other address to the browser's own WebSocket", () => {
     const p = pageWindow();
-    const other = new p.win.WebSocket("wss://example.com/x", ["a"]) as unknown as InstanceType<typeof p.Native>;
-    expect(other).toBeInstanceOf(p.Native);
-    expect([other.url, other.protocols]).toEqual(["wss://example.com/x", ["a"]]);
+    const other = new p.win.WebSocket("wss://example.com/x", ["a"]);
+    // The browser made a socket of its own, as the page asked, and the editor is asked for nothing.
+    const [made] = p.natives;
+    expect([p.natives.length, made!.url, made!.protocols]).toEqual([1, "wss://example.com/x", ["a"]]);
     expect(p.posted).toEqual([]);
-    // And one of the browser's own still counts as a WebSocket of the page.
-    expect(other instanceof p.win.WebSocket).toBe(true);
+    // It is what the page has, and it was made for the page's WebSocket: it is one to the page, it sends by the
+    // browser's own send, and the browser's events are told on it.
+    expect([made!.socket === other, other instanceof p.win.WebSocket, Object.getPrototypeOf(other) === p.win.WebSocket.prototype]).toEqual([true, true, true]);
+    const seen = events(other);
+    other.send("x");
+    other.dispatchEvent(new MessageEvent("message", { data: "back" }));
+    expect([made!.sent, seen]).toEqual([["x"], ["message back"]]);
+    // One of the browser's own that was not made for the page's WebSocket is none of the page's, nor is anything else.
+    expect((new p.Native("", []) as unknown) instanceof p.win.WebSocket).toBe(false);
     expect({} instanceof p.win.WebSocket).toBe(false);
   });
   it("asks the editor for a socket of the box, by way of the service worker", () => {
@@ -597,11 +610,7 @@ describe.each(FORMS)("the script of a page of the box (%s)", (_form, form) => {
     expect(got[1]).toEqual({ type: "close", code: 3000, reason: "done" });
     expect(checkSocketUp(got[1])).not.toBeNull();
   });
-  // A fault of the script as it is served today, kept as it is here (this change moves code and
-  // changes no behaviour): a message is handed over a moment after send() returns, and only if the
-  // socket is still open then, so one sent just before close() is dropped. When that is put right
-  // this test passes, and "fails" comes off.
-  it.fails("delivers a message sent just before close()", async () => {
+  it("delivers a message sent just before close()", async () => {
     const p = pageWindow();
     const { socket, port } = socketOf(p);
     const got = heard(port);

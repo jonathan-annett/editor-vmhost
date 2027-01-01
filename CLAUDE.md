@@ -103,8 +103,9 @@ They were learnt in the editor this came from. Do not weaken one without the own
 - `npm run check:ws`: the WebSocket of a page in the preview beside Chrome's own, in headless
   Chrome, with no machine and no network: one page loaded by itself and in the preview (the
   package's own service worker, bridge page, script and `PreviewHost`), the same scenarios
-  run in both against one server on localhost, and what each page saw compared. It needs
-  Chrome (`CHROME=/path`).
+  run in both against one server on localhost, and what each page saw compared; then the
+  scenarios once more against that server by a name that is not the box's, where the
+  browser connects itself. It needs Chrome (`CHROME=/path`).
 - **The page's WebSocket is proven by its suite** (`docs/ws-shim-proof.md`):
   `test/preview-ws-shim.test.ts` and `test/preview-ws-end-to-end.test.ts` in `npm test`, and
   `npm run check:ws`. A difference from the browser's own is either put right or listed
