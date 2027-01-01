@@ -423,6 +423,11 @@ export async function startLinux(el: HTMLElement, dir: FileSystemDirectoryHandle
     active = tab;
     for (const text of kernelBacklog.splice(0)) tab.term.write(text);
     fit();
+    // What came while it was hidden may have been drawn then, with nothing to measure its letters by: each was
+    // then given a whole cell more room, and the text stood spread out until something drew it again (a click
+    // in it did). A program that is told its size as another terminal is selected does just that: every
+    // terminal but the last after a resume. So it is drawn anew whenever it is shown.
+    tab.term.refresh(0, tab.term.rows - 1);
     tab.term.focus();
     opts.onTerminals?.();
   }
