@@ -113,6 +113,38 @@ function showPreview(port: number, path = "/"): void {
   preview.navigate(port, path);
 }
 
+/** The other windows this page opened for terminals, by name. */
+const others = new Map<string, Window>();
+
+/**
+ * Another window of this site for terminals to be put into: blank, with this page's style sheets (the
+ * terminal's are among them) and one element that fills it. Closed by the user, it calls `gone` while its page
+ * is still there, so that what is in it can be taken back first.
+ */
+function otherWindow(name: string, gone: () => void): HTMLElement {
+  const win = window.open("", name, "popup,width=640,height=320");
+  if (!win) throw new Error("the browser did not open a window");
+  others.set(name, win);
+  win.document.title = name;
+  for (const sheet of document.querySelectorAll("style, link[rel=stylesheet]")) win.document.head.append(win.document.importNode(sheet, true));
+  const fill = win.document.createElement("style");
+  fill.textContent = "html, body { margin: 0; height: 100%; background: #000; } #place { position: fixed; inset: 0; } #place .linux-tab-term { height: 100%; }";
+  win.document.head.append(fill);
+  const place = Object.assign(win.document.createElement("div"), { id: "place" });
+  win.document.body.append(place);
+  win.addEventListener("pagehide", () => {
+    if (others.get(name) !== win) return;
+    others.delete(name);
+    gone();
+  });
+  return place;
+}
+function closeOther(name: string): void {
+  const win = others.get(name);
+  others.delete(name);
+  win?.close();
+}
+
 async function start(): Promise<void> {
   if (session) return;
   status("starting…");
@@ -180,7 +212,20 @@ Object.assign(window, {
     start, stop, suspend, list, showPreview,
     // A terminal out of the tabs, in a box of the page's own, and back among them.
     undock: (id: number) => session?.undockTerminal(id, $("apart")),
-    dock: (id: number) => session?.dockTerminal(id),
+    dock: (id: number) => {
+      session?.dockTerminal(id);
+      closeOther(`terminal-${id}`);
+    },
+    // A terminal in a window of the browser's, and all the tabs in one: closed, what was in it comes back here.
+    toWindow: (id: number) => session?.undockTerminal(id, otherWindow(`terminal-${id}`, () => session?.dockTerminal(id))),
+    tabsToWindow: () => session?.moveTabs(otherWindow("tabs", () => session?.moveTabs($("terminal")))),
+    tabsBack: () => {
+      session?.moveTabs($("terminal"));
+      closeOther("tabs");
+    },
+    closeWindows: () => {
+      for (const name of [...others.keys()]) closeOther(name);
+    },
     session: () => session,
     changes: () => changes,
     said: () => said,
