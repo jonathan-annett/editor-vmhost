@@ -247,11 +247,26 @@ export interface LinuxSession {
   flush(): Promise<void>;
   /** Flushes, stops the kernel and removes the terminal. */
   stop(): Promise<void>;
-  /** The terminals, in tab order. The ones below this act on the active one. */
-  terminals(): { id: number; title: string; active: boolean }[];
+  /**
+   * The terminals, in tab order. `active` is the one that was selected or typed into last: the ones below this
+   * act on it. `apart` is one that was taken out of the tabs (`undockTerminal`). `shown` is one that can be
+   * seen: every one that is apart, and of the others the one tab that is selected.
+   */
+  terminals(): { id: number; title: string; active: boolean; apart: boolean; shown: boolean }[];
   /** Opens another terminal with a shell of its own, and selects it. */
   addTerminal(): Promise<number>;
+  /** Makes a terminal the active one, with the keyboard. One of the tabs is shown in place of the tab that was. */
   selectTerminal(id: number): void;
+  /**
+   * Takes a terminal out of the tabs and puts it into `into`, an element of the editor's in this same page:
+   * a window of the editor's own making, say. There it stays shown whichever tab is selected, is fitted to
+   * that element whenever its size changes, and is the active one when it is typed into. Another of the tabs
+   * is shown in its place, if there is one. A terminal that is out already is moved. When Linux stops or is
+   * suspended it is removed like any other: after a resume every terminal is among the tabs again.
+   */
+  undockTerminal(id: number, into: HTMLElement): void;
+  /** Puts a terminal that was taken out back among the tabs, and selects it. */
+  dockTerminal(id: number): void;
   /** Ends the terminal's shell and removes it. The last one cannot be closed. */
   closeTerminal(id: number): void;
   /** What the terminal shows now, scrollback included (for tests). */
@@ -330,6 +345,8 @@ interface Tab {
   /** What the program in it calls itself (the window title it set), if it did. */
   title: string;
   closed: boolean;
+  /** Taken out of the tabs: it is in an element of the editor's, and shown whichever tab is selected. */
+  apart: boolean;
 }
 
 const MAC = /Mac|iPhone|iPad/.test(navigator.platform);
@@ -346,7 +363,10 @@ export async function startLinux(el: HTMLElement, dir: FileSystemDirectoryHandle
   let folder: UnixFolder | undefined;
   let stopListening = () => {};
   const tabs: Tab[] = [];
+  /** The terminal that was selected or typed into last. */
   let active: Tab | undefined;
+  /** Of the terminals among the tabs, the one that is shown. */
+  let docked: Tab | undefined;
   let nextId = 1;
   /** Something was typed into a terminal: there may be work in it that a reload would end. */
   let used = false;
@@ -387,7 +407,13 @@ export async function startLinux(el: HTMLElement, dir: FileSystemDirectoryHandle
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
     term.open(host);
-    const tab: Tab = { id: nextId++, el: host, term, fitAddon, shell: undefined, title: "", closed: false };
+    const tab: Tab = { id: nextId++, el: host, term, fitAddon, shell: undefined, title: "", closed: false, apart: false };
+    // With more than one terminal to be seen, the one the user types into is the one that is meant.
+    term.textarea?.addEventListener("focus", () => {
+      if (tab.closed || active === tab) return;
+      active = tab;
+      opts.onTerminals?.();
+    });
     term.attachCustomKeyEventHandler((e) => {
       if (e.type !== "keydown") return true;
       const what = clipboardKey(e, MAC, term.hasSelection());
@@ -417,19 +443,62 @@ export async function startLinux(el: HTMLElement, dir: FileSystemDirectoryHandle
     return tab;
   }
 
+  /** Whether an element can be seen at all: one that is hidden, or in something hidden, has no size to fit to. */
+  const seen = (element: HTMLElement) => element.getClientRects().length > 0;
+
+  /**
+   * Draws a terminal anew. What came while it was hidden may have been drawn then, with nothing to measure its
+   * letters by: each was then given a whole cell more room, and the text stood spread out until something drew
+   * it again (a click in it did). A program that is told its size as another terminal is selected does just
+   * that: every terminal but the last after a resume. So it is drawn anew whenever it is shown.
+   */
+  const redraw = (tab: Tab) => tab.term.refresh(0, tab.term.rows - 1);
+
+  /** Shows `tab` as the one of the tabs that is seen. */
+  function show(tab: Tab): void {
+    for (const t of tabs) if (!t.apart) t.el.hidden = t !== tab;
+    docked = tab;
+  }
+
   function select(tab: Tab): void {
     if (tab.closed) return;
-    for (const t of tabs) t.el.hidden = t !== tab;
+    if (!tab.apart) show(tab);
     active = tab;
     for (const text of kernelBacklog.splice(0)) tab.term.write(text);
     fit();
-    // What came while it was hidden may have been drawn then, with nothing to measure its letters by: each was
-    // then given a whole cell more room, and the text stood spread out until something drew it again (a click
-    // in it did). A program that is told its size as another terminal is selected does just that: every
-    // terminal but the last after a resume. So it is drawn anew whenever it is shown.
-    tab.term.refresh(0, tab.term.rows - 1);
+    redraw(tab);
     tab.term.focus();
     opts.onTerminals?.();
+  }
+
+  /** The tab to show when the one at `at` is no longer among the tabs: the next one, or else the one before. */
+  const tabNear = (at: number) => tabs.slice(at).find((t) => !t.apart) ?? tabs.slice(0, at).reverse().find((t) => !t.apart);
+
+  function undock(tab: Tab, into: HTMLElement): void {
+    if (tab.closed) return;
+    if (into.ownerDocument !== el.ownerDocument) throw new Error("A terminal stays in the page it was made in.");
+    const at = tabs.indexOf(tab);
+    tab.apart = true;
+    tab.el.hidden = false;
+    into.append(tab.el);
+    sizes.observe(tab.el);
+    if (docked === tab) {
+      docked = undefined;
+      const next = tabNear(at);
+      if (next) {
+        show(next);
+        redraw(next);
+      }
+    }
+    select(tab);
+  }
+
+  function dock(tab: Tab): void {
+    if (tab.closed || !tab.apart) return;
+    sizes.unobserve(tab.el);
+    tab.apart = false;
+    el.append(tab.el);
+    select(tab);
   }
 
   function dropTab(tab: Tab): void {
@@ -442,21 +511,35 @@ export async function startLinux(el: HTMLElement, dir: FileSystemDirectoryHandle
     } catch {
       // ended already
     }
+    sizes.unobserve(tab.el);
     tab.term.dispose();
     tab.el.remove();
+    if (docked === tab) {
+      // Another tab takes its place, and does not take the keyboard from a terminal that is apart.
+      docked = undefined;
+      const next = tabNear(at);
+      if (next) {
+        show(next);
+        fit();
+        redraw(next);
+      }
+    }
     if (active === tab) {
       active = undefined;
-      const next = tabs[Math.min(at, tabs.length - 1)];
+      const next = docked ?? tabs[Math.min(at, tabs.length - 1)];
       if (next) select(next);
     }
     opts.onTerminals?.();
   }
 
+  /** Fits every terminal that is shown to its element: the tab that is selected, and each that is apart. */
   function fit(): void {
-    const tab = active;
-    if (stopped || !tab || !tab.el.offsetParent) return; // hidden: xterm would measure nothing
-    tab.fitAddon.fit();
-    tab.shell?.resize(tab.term.cols, tab.term.rows);
+    if (stopped) return;
+    for (const tab of tabs) {
+      if ((!tab.apart && tab !== docked) || !seen(tab.el)) continue; // hidden: xterm would measure nothing
+      tab.fitAddon.fit();
+      tab.shell?.resize(tab.term.cols, tab.term.rows);
+    }
   }
 
   async function stop(): Promise<void> {
@@ -697,11 +780,19 @@ export async function startLinux(el: HTMLElement, dir: FileSystemDirectoryHandle
       flush: () => mounted.flush(),
       stop,
       // The shell's own title is "user@host: directory": the directory is the part that tells tabs apart.
-      terminals: () => tabs.map((t, n) => ({ id: t.id, title: `${n + 1}: ${t.title.replace(/^\S+@\S+:\s*/, "") || "shell"}`, active: t === active })),
+      terminals: () => tabs.map((t, n) => ({ id: t.id, title: `${n + 1}: ${t.title.replace(/^\S+@\S+:\s*/, "") || "shell"}`, active: t === active, apart: t.apart, shown: t.apart || t === docked })),
       addTerminal,
       selectTerminal: (id) => {
         const tab = byId(id);
         if (tab) select(tab);
+      },
+      undockTerminal: (id, into) => {
+        const tab = byId(id);
+        if (tab) undock(tab, into);
+      },
+      dockTerminal: (id) => {
+        const tab = byId(id);
+        if (tab) dock(tab);
       },
       closeTerminal: (id) => {
         const tab = byId(id);
