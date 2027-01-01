@@ -1,0 +1,296 @@
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { PreviewHost, serveSocket, type BoxConnect } from "../src/preview/host";
+import { MAX_SOCKETS, MAX_SOCKET_MESSAGE, type SocketDown } from "../src/preview/protocol";
+import type { ByteDuplex } from "../src/preview/websocket";
+import { connectLocal, editorFor, page, PAGE_FORMS, type PageForm } from "./support/page-forms";
+// @ts-expect-error a plain script, with no types
+import { scenarios as untyped, watch as untypedWatch } from "./support/ws-scenarios.mjs";
+// @ts-expect-error a plain script, with no types
+import { deadPort, wsServer } from "./support/ws-server.mjs";
+
+// The page's WebSocket from end to end, against a real WebSocket server, and
+// held against a WebSocket that is not ours (docs/ws-shim-proof.md):
+//
+//   the page's script (in a stand-in window, in both its forms)
+//     -> its MessagePort -> the editor's serveSocket -> runWebSocket
+//     -> a connection of this machine -> a WebSocket server on localhost
+//
+// Every scenario of support/ws-scenarios.mjs is run twice against the same
+// server: on the preview's WebSocket, and on Node's own. What the page saw
+// (the events in order with their fields, the socket's state at each, what
+// was thrown) must be the same.
+//
+// What is made equal before the two are compared, and why:
+//
+//  1. Node's own WebSocket tells a failure with an ErrorEvent, a browser
+//     with a plain Event (the standard's "fire an event named error"): the
+//     class is told as Event. Nothing else of the trace is touched.
+//  2. Where Node's own WebSocket does not do as a browser's, the scenario
+//     says what a browser's gives (`inNode.own`), and that is compared with
+//     in place of Node's. The check in a browser (npm run check:ws) holds
+//     each of those against Chrome's own WebSocket at every run.
+//  3. The addresses are the server's own (ws://localhost:<port>/…) for
+//     both, so `url` and a message's `origin` need nothing done to them.
+//     (A page's address relative to itself is the preview's: that is held
+//     in preview-ws-shim.test.ts, and in the check in a browser.)
+//  4. `extensions` is "" on both: the server offers none. (A browser asks
+//     for compression and the editor's client does not; a server that
+//     gives it would show there. No page-visible difference follows.)
+//
+// Not made equal, but named: `bufferedAmount`, `isTrusted`, the bounds of
+// the editor, and when a promise's continuation runs. Those scenarios are
+// marked "differs", and each side is held as it is.
+//
+// A scenario marked "fault" is a known fault: its test is expected to fail,
+// and fails the run when the fault is put right, so that it is taken off
+// the list. SHOW_FAULTS=1 runs them as ordinary tests, to see each one.
+
+interface Scenario {
+  name: string;
+  expect: "same" | "fault" | "differs";
+  why?: string;
+  racy?: boolean;
+  inNode?: { why: string; own: unknown };
+  preview?: unknown;
+  run(env: { WebSocket: unknown; at(path: string): string; nowhere: string }): Promise<unknown>;
+}
+const scenarios = untyped as Scenario[];
+/** One line of a trace: an event the page was told, or a note of the scenario's own. */
+interface Told {
+  event?: string;
+  code?: number;
+  reason?: string;
+  wasClean?: boolean;
+}
+const watch = untypedWatch as (socket: WebSocket) => { socket: WebSocket; trace: Told[]; opened(): Promise<boolean>; done(): Promise<Told[]> };
+const scenario = (name: string) => scenarios.find((s) => s.name.startsWith(name))!;
+
+/** A known fault: expected to fail. */
+const fault = process.env.SHOW_FAULTS ? it : it.fails;
+// Node has a WebSocket of its own from 22, and CloseEvent as a global from 23: below that there is nothing to compare with.
+const canCompare = typeof WebSocket === "function" && typeof CloseEvent === "function";
+
+let server: { port: number; live(origin?: string): string[]; ended: { path: string; goodbye: unknown }[]; close(): Promise<void> };
+let dead = 0;
+beforeAll(async () => {
+  server = await wsServer();
+  dead = await deadPort();
+});
+afterAll(() => server.close());
+
+/** The sockets open at the server that the editor made for a page (Node's own WebSocket leaves some of its own open, and those are not ours to count). */
+const left = () => server.live(`http://localhost:${server.port}`);
+const at = (path: string) => `ws://localhost:${server.port}${path}`;
+const filled = (trace: unknown) => JSON.parse(JSON.stringify(trace).replaceAll("PORT", String(server.port))) as unknown;
+/** What a scenario gives on this WebSocket. */
+const run = (s: Scenario, WS: unknown) => s.run({ WebSocket: WS, at, nowhere: `ws://localhost:${dead}/` });
+
+/** What a browser's own WebSocket gives for a scenario: Node's own, or what the scenario says where Node's is not the measure. */
+const own = new Map<string, Promise<unknown>>();
+function browsers(s: Scenario): Promise<unknown> {
+  if (s.inNode) return Promise.resolve(filled(s.inNode.own));
+  // (1) above: the class of the error event.
+  if (!own.has(s.name)) own.set(s.name, run(s, WebSocket).then((trace) => JSON.parse(JSON.stringify(trace).replaceAll('"class":"ErrorEvent"', '"class":"Event"').replaceAll("[object ErrorEvent]", "[object Event]")) as unknown));
+  return own.get(s.name)!;
+}
+
+describe.skipIf(!canCompare).each(PAGE_FORMS)("a page's WebSocket against a real server, beside the browser's own (%s)", (_form, form) => {
+  let editor: ReturnType<typeof editorFor>;
+  afterEach(() => editor?.close());
+  /** The WebSocket of a page of the box, served by the editor's own code. */
+  const previews = (order?: Parameters<typeof editorFor>[1]) => {
+    editor = editorFor(connectLocal, order);
+    return page(form, { at: `https://preview.example/vm/${server.port}/`, controller: editor.controller, native: WebSocket }).WebSocket;
+  };
+
+  for (const s of scenarios) {
+    if (s.racy) continue;
+    if (s.expect === "same") it(s.name, async () => expect(await run(s, previews())).toEqual(await browsers(s)), 30_000);
+    // A fault: what the page sees, what a browser does, and what it breaks are in the scenario's `why`, and in docs/ws-shim-proof.md.
+    else if (s.expect === "fault") fault(`${s.name} (${s.why})`, async () => expect(await run(s, previews())).toEqual(await browsers(s)), 30_000);
+    else {
+      it(`${s.name}: not so (${s.why})`, async () => {
+        const got = await run(s, previews());
+        expect(got).toEqual(filled(s.preview));
+        expect(got).not.toEqual(await browsers(s));
+      }, 30_000);
+    }
+  }
+
+  // close() while the socket is still connecting races with the connection itself. Both orders, each made to happen.
+  describe("close() while connecting", () => {
+    const hanging = scenario("send() while connecting throws");
+    const answering = scenario("close() while connecting to a server that would have answered");
+    it("gives up at once, as a browser does, when the editor has the connection before it hears of the goodbye", async () => {
+      expect(await run(hanging, previews("connection first"))).toEqual(filled(hanging.inNode!.own));
+    });
+    fault(`is an error and 1006, as in a browser, when the editor hears of the goodbye before it has the connection (${answering.why})`, async () => {
+      expect(await run(answering, previews("goodbye first"))).toEqual(filled(answering.inNode!.own));
+    });
+    it("leaves nothing open at the server either way", async () => {
+      await run(answering, previews("goodbye first"));
+      await vi.waitFor(() => expect(left()).toEqual([]), 5000);
+    });
+  });
+
+  it("ends every connection it made when its sockets are over", async () => {
+    const WS = previews();
+    for (const name of ["text of every length form", "a server that answers 404", "a frame from the server that breaks the protocol", "the server's goodbye with no code"]) await run(scenario(name), WS);
+    await vi.waitFor(() => expect(left()).toEqual([]), 5000);
+    expect(editor.live.size).toBe(0);
+  });
+});
+
+describe.skipIf(!canCompare)("the editor's side of a page's WebSocket", () => {
+  let editor: ReturnType<typeof editorFor>;
+  afterEach(() => {
+    editor?.close();
+    vi.useRealTimers();
+  });
+
+  // Seen in Chrome by hand, not by the check (it takes a minute): its own WebSocket waits 60 s, and then tells a close
+  // with 1006 and no error.
+  it("gives up a server that never answers the page's goodbye after 3 s, and tells an error and 1006 (a browser waits longer, and tells no error)", async () => {
+    editor = editorFor();
+    const socket = new (page(PAGE_FORMS[0]![1], { controller: editor.controller }).WebSocket)(at("/deaf"));
+    const w = watch(socket);
+    await w.opened();
+    const began = Date.now();
+    socket.close(1000);
+    await w.done();
+    expect(w.trace.filter((t) => t.event).map((t) => (t.event === "close" ? `close ${t.code} ${t.wasClean}` : t.event))).toEqual(["open", "error", "close 1006 false"]);
+    expect(Date.now() - began).toBeGreaterThanOrEqual(2900);
+    expect(Date.now() - began).toBeLessThan(8000);
+  }, 10_000);
+
+  /** A connection whose other end never says anything. */
+  const silent = (): ByteDuplex => ({ readable: new ReadableStream<Uint8Array>(), writable: new WritableStream<Uint8Array>() });
+
+  // A fault of the editor's side (host.ts), kept as it is: a goodbye that comes while the connection is
+  // being made is put aside until the socket is open, "as the RFC wants". A page that gives up on a
+  // server that is slow to answer is told nothing until the handshake's own 10 s have passed; a browser
+  // tells it at once (error, then close with 1006). Seen in Chrome too (npm run check:ws tells how
+  // long the scenario took). It hurts a page that tries again on a timer of its own: every attempt it
+  // gave up stays, and counts against MAX_SOCKETS, for 10 s.
+  fault("tells a page that closed while connecting at once, also when the goodbye came before the connection", async () => {
+    vi.useFakeTimers();
+    const down: SocketDown[] = [];
+    let give!: (stream: ByteDuplex) => void;
+    const served = serveSocket({ port: 3000, path: "/", protocols: [] }, () => new Promise<ByteDuplex>((r) => (give = r)), (m) => void down.push(m), () => {});
+    served.up({ type: "close", code: 1000, reason: "" });
+    give(silent());
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(down).toEqual([{ type: "close", code: 1006, reason: "", clean: false }]);
+  });
+  it("tells such a page only when the handshake's 10 s are over, as it is now", async () => {
+    vi.useFakeTimers();
+    const down: SocketDown[] = [];
+    let give!: (stream: ByteDuplex) => void;
+    const served = serveSocket({ port: 3000, path: "/", protocols: [] }, () => new Promise<ByteDuplex>((r) => (give = r)), (m) => void down.push(m), () => {});
+    served.up({ type: "close", code: 1000, reason: "" });
+    give(silent());
+    await vi.advanceTimersByTimeAsync(9900);
+    expect(down).toEqual([]);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(down).toEqual([{ type: "close", code: 1006, reason: "", clean: false }]);
+  });
+
+  it("takes a message of exactly the bound from a page, and none over it", async () => {
+    editor = editorFor();
+    const WS = page(PAGE_FORMS[0]![1], { controller: editor.controller }).WebSocket;
+    const socket = new WS(at("/tally"));
+    const w = watch(socket);
+    await w.opened();
+    socket.send(new Uint8Array(MAX_SOCKET_MESSAGE));
+    await new Promise((r) => setTimeout(r, 0));
+    socket.close(1000);
+    await w.done();
+    expect(w.trace.at(-1)).toMatchObject({ code: 4001, reason: `binary:${MAX_SOCKET_MESSAGE}`, wasClean: true });
+  }, 30_000);
+});
+
+/**
+ * The editor's PreviewHost outside a browser: it uses the page's `document`
+ * and `window` only to make its frame and to hear the bridge page say it is
+ * ready, so stand-ins for those are enough. `controller` does what the
+ * preview's service worker and bridge page do with a page's socket: pass it
+ * on to the editor, with its port.
+ */
+function previewHost(connect: BoxConnect) {
+  const listeners: ((event: object) => void)[] = [];
+  let bridge!: MessagePort;
+  const contentWindow = { postMessage: (_message: unknown, _origin: string, ports: MessagePort[]) => void (bridge = ports[0]!) };
+  vi.stubGlobal("document", { createElement: () => ({ setAttribute() {}, remove() {}, contentWindow }) });
+  vi.stubGlobal("window", { addEventListener: (_type: string, listener: (event: object) => void) => void listeners.push(listener), removeEventListener() {} });
+  vi.stubGlobal("location", { origin: "https://editor.example" });
+  const host = new PreviewHost({ origin: "https://preview.example", fetch: () => null, connect: () => connect });
+  listeners[0]!({ origin: "https://preview.example", source: contentWindow, data: { type: "preview:ready" } });
+  return {
+    host,
+    controller: { postMessage: (message: unknown, transfer: MessagePort[]) => bridge.postMessage({ type: "socket", socket: (message as { socket: unknown }).socket }, transfer) },
+    close() {
+      host.dispose();
+      bridge.close();
+    },
+  };
+}
+
+describe.skipIf(!canCompare).each(PAGE_FORMS)("a page's WebSocket by way of the editor's PreviewHost (%s)", (_form, form: PageForm) => {
+  let preview: ReturnType<typeof previewHost>;
+  afterEach(() => {
+    preview?.close();
+    vi.unstubAllGlobals();
+  });
+  const pageOf = () => {
+    preview = previewHost(connectLocal);
+    return page(form, { at: `https://preview.example/vm/${server.port}/`, controller: preview.controller, native: WebSocket });
+  };
+  const outline = (trace: Told[]) => trace.filter((t) => t.event).map((t) => (t.event === "close" ? `close ${t.code} ${t.wasClean}` : t.event));
+
+  it("does as the browser's own, as by serveSocket alone", async () => {
+    const WS = pageOf().WebSocket;
+    for (const name of ["every kind of data a page can send", "the server's goodbye is told with its code and reason", "a port on which nothing listens", "close() with a code and a reason of the page's own", "many messages from the page at once"]) {
+      const s = scenario(name);
+      expect(await run(s, WS), s.name).toEqual(await browsers(s));
+    }
+    await vi.waitFor(() => expect(left()).toEqual([]), 5000);
+  });
+
+  it(`serves ${MAX_SOCKETS} sockets at once and no more: one more is told an error and a close with 1006, until another has closed (a browser has no such bound)`, async () => {
+    const WS = pageOf().WebSocket;
+    const sockets = Array.from({ length: MAX_SOCKETS + 1 }, () => watch(new WS(at("/echo"))));
+    const opened = await Promise.all(sockets.map((w) => w.opened()));
+    expect(opened.filter(Boolean).length).toBe(MAX_SOCKETS);
+    // Which one is refused is not said: the sockets reach the editor in the order they were made, so it is the last.
+    expect(opened.indexOf(false)).toBe(MAX_SOCKETS);
+    expect(outline(await sockets[MAX_SOCKETS]!.done())).toEqual(["error", "close 1006 false"]);
+    expect(left().length).toBe(MAX_SOCKETS);
+    // With one closed there is room for one more.
+    sockets[0]!.socket.close(1000);
+    await sockets[0]!.done();
+    const again = watch(new WS(at("/echo")));
+    expect(await again.opened()).toBe(true);
+    // And a page's own WebSocket to another site is the browser's, and does not count.
+    for (const w of [...sockets.slice(1, MAX_SOCKETS), again]) w.socket.close(1000);
+    await Promise.all([...sockets.slice(1, MAX_SOCKETS), again].map((w) => w.done()));
+    await vi.waitFor(() => expect(left()).toEqual([]), 5000);
+  });
+
+  it("says goodbye to the server for a page that goes away, with 1000 (a browser says 1001)", async () => {
+    const p = pageOf();
+    const w = watch(new p.WebSocket(at("/echo?gone")));
+    await w.opened();
+    p.listeners.get("pagehide")!({} as never);
+    await vi.waitFor(() => expect(server.ended.find((e) => e.path === "/echo?gone")).toEqual({ path: "/echo?gone", goodbye: 1000 }));
+    await vi.waitFor(() => expect(left()).toEqual([]), 5000);
+  });
+
+  it("ends a page's sockets when the editor lets the preview go, and the page is told an error and 1006", async () => {
+    const p = pageOf();
+    const w = watch(new p.WebSocket(at("/echo")));
+    await w.opened();
+    preview.host.dispose();
+    expect(outline(await w.done())).toEqual(["open", "error", "close 1006 false"]);
+    await vi.waitFor(() => expect(left()).toEqual([]), 5000);
+  });
+});

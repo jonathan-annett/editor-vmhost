@@ -92,6 +92,7 @@
     "surface": "node scripts/surface.mjs --write",
     "demo": "node demo/server.mjs",
     "check": "node demo/check.mjs",
+    "check:ws": "node scripts/ws-shim-check.mjs",
     "release": "node scripts/release.mjs"
   },
   "dependencies": {

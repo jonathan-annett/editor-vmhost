@@ -1,0 +1,915 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { checkSocket, checkSocketUp } from "../src/preview/protocol";
+import { heard, page, PAGE_FORMS, settle, StandInNative, type Posted, type ShimSocket } from "./support/page-forms";
+
+// The page's WebSocket by itself (docs/ws-shim-proof.md): the script that is
+// put into every page of the box, with the editor's end of each socket's
+// port played by hand. What is asked here is what a page can see of it, held
+// against what a browser's own WebSocket does (the WebSockets standard, and
+// RFC 6455 as far as a page sees it). Both forms of the script are asked the
+// same: the module, and the file as it is served.
+//
+// What a real server and a real connection can show is in
+// preview-ws-end-to-end.test.ts, beside a WebSocket that is not ours; what
+// only a browser can show is in the check in a browser (npm run check:ws).
+// Here is the rest: how addresses are taken, what goes over the port, what
+// the script does with anything the other end of the port may say, what is
+// kept of a socket when it is over, and the console.
+//
+// A test marked `fault` is a known fault: it is expected to fail, and fails
+// the run when the fault is put right, so that the mark comes off.
+// SHOW_FAULTS=1 runs them as ordinary tests, to see each one fail.
+const fault = process.env.SHOW_FAULTS ? it : it.fails;
+
+const enc = (text: string) => new TextEncoder().encode(text);
+const once = (socket: EventTarget, type: string) => new Promise<Event>((resolve) => socket.addEventListener(type, resolve, { once: true }));
+/** What a page is told of a socket, in short. */
+function told(socket: WebSocket) {
+  const seen: string[] = [];
+  socket.addEventListener("open", () => seen.push(`open (state ${socket.readyState})`));
+  socket.addEventListener("message", (e) => seen.push(`message ${typeof e.data === "string" ? e.data : (e.data as object).constructor.name}`));
+  socket.addEventListener("error", () => seen.push(`error (state ${socket.readyState})`));
+  socket.addEventListener("close", (e) => seen.push(`close ${e.code} "${e.reason}" ${e.wasClean} (state ${socket.readyState})`));
+  return seen;
+}
+const thrown = (fn: () => unknown) => {
+  try {
+    fn();
+    return null;
+  } catch (e) {
+    return e as DOMException;
+  }
+};
+
+describe.each(PAGE_FORMS)("the page's WebSocket (%s)", (_form, form) => {
+  const ports: MessagePort[] = [];
+  afterEach(() => {
+    for (const port of ports.splice(0)) port.close();
+  });
+  const pageAt = (at?: string, controlled = true) => page(form, { at, controller: controlled ? undefined : null });
+  /** A socket of the page, with the editor's end of its port. */
+  function socketOf(p: ReturnType<typeof pageAt>, url: unknown = "/ws", protocols?: unknown) {
+    const socket = new p.WebSocket(url, protocols);
+    const { message, port } = p.posted.at(-1) as Posted;
+    ports.push(port);
+    return { socket, message, port };
+  }
+  /** A socket the editor has opened. */
+  async function openOf(p: ReturnType<typeof pageAt>, url: unknown = "/ws", protocol = "") {
+    const s = socketOf(p, url);
+    const open = once(s.socket, "open");
+    s.port.postMessage({ type: "open", protocol });
+    await open;
+    return s;
+  }
+  /** The sockets the script still keeps for the page's leaving: those it says goodbye for then. */
+  function kept(p: ReturnType<typeof pageAt>): ShimSocket[] {
+    const left: ShimSocket[] = [];
+    const real = p.WebSocket.prototype._leave!;
+    p.WebSocket.prototype._leave = function (this: ShimSocket) {
+      left.push(this);
+      return real.call(this);
+    };
+    p.listeners.get("pagehide")!({} as never);
+    p.WebSocket.prototype._leave = real;
+    return left;
+  }
+
+  describe("which addresses it takes, and what it asks the editor for", () => {
+    it("takes an address as a browser does: against the page's own, with ws for http", () => {
+      const at = "https://preview.example/vm/8000/app/index.html?tab=1#top";
+      const p = pageAt(at);
+      // What is given, and the port and path in the box it leads to.
+      const cases: [unknown, number, string][] = [
+        ["/ws", 8000, "/ws"],
+        ["ws", 8000, "/app/ws"],
+        ["./live?x=1&y=%20", 8000, "/app/live?x=1&y=%20"],
+        ["../up", 8000, "/up"],
+        ["?only=query", 8000, "/app/index.html?only=query"],
+        ["", 8000, "/app/index.html?tab=1"],
+        ["//preview.example/root", 8000, "/root"],
+        ["https://preview.example/secure", 8000, "/secure"],
+        ["wss://preview.example/vm/3000/hmr?token=a", 3000, "/hmr?token=a"],
+        ["/vm/3000", 3000, "/"],
+        ["/vm/3000?x", 3000, "/?x"],
+        ["ws://localhost:5173/", 5173, "/"],
+        ["ws://localhost:5173", 5173, "/"],
+        ["http://localhost:5173/a b", 5173, "/a%20b"],
+        ["ws://127.0.0.1/x", 80, "/x"],
+        ["wss://localhost/x", 443, "/x"],
+        ["https://[::1]:8443/x", 8443, "/x"],
+        ["WS://LOCALHOST:81/Path", 81, "/Path"],
+        [new URL("ws://localhost:9000/from-a-url"), 9000, "/from-a-url"],
+        [{ toString: () => "/from-text" }, 8000, "/from-text"],
+      ];
+      for (const [given, port, path] of cases) {
+        const { socket, message } = socketOf(p, given);
+        expect(message, String(given)).toEqual({ type: "preview:socket", socket: { port, path, protocols: [] } });
+        // What it asks for is something the editor takes.
+        expect(checkSocket(message.socket), String(given)).toEqual(message.socket);
+        // And `url` is what a browser's own would say for that page and address.
+        const browsers = new URL(String(given), at);
+        browsers.protocol = browsers.protocol.replace("http", "ws");
+        expect(socket.url, String(given)).toBe(browsers.href);
+        expect(socket.readyState).toBe(0);
+      }
+    });
+    it("leaves every other address to the browser's own WebSocket, given as the page gave it", () => {
+      const p = pageAt();
+      const given = ["wss://example.com/x", "ws://preview.example:81/x", "wss://localhost.example/", "ws://192.168.1.2:3000/", "ws://0.0.0.0:3000/", "ftp://localhost/", "blob:x", "ws://", "ws://localhost:99999/", "http://[bad"];
+      for (const url of given) {
+        const protocols = ["a", "b"];
+        const other = new p.WebSocket(url, protocols) as unknown as StandInNative;
+        expect(other, url).toBeInstanceOf(StandInNative);
+        expect(other.url, url).toBe(url);
+        expect(other.protocols, url).toBe(protocols);
+      }
+      // Without subprotocols the browser's own is given an empty list, which is the same to it.
+      expect((new p.WebSocket("wss://example.com/") as unknown as StandInNative).protocols).toEqual([]);
+      expect(p.posted).toEqual([]);
+      // A page of the preview's host that is no page of the box has no port of its own.
+      const elsewhere = pageAt("https://preview.example/other/page");
+      expect(new elsewhere.WebSocket("/ws")).toBeInstanceOf(StandInNative);
+      expect(socketOf(elsewhere, "/vm/8000/ws").message.socket).toMatchObject({ port: 8000, path: "/ws" });
+    });
+    it("lets what the browser's own WebSocket throws come to the page", () => {
+      class Refusing {
+        constructor() {
+          throw new DOMException("The URL 'ftp://localhost/' is invalid.", "SyntaxError");
+        }
+      }
+      const p = page(form, { native: Refusing });
+      expect(thrown(() => new p.WebSocket("ftp://localhost/"))?.name).toBe("SyntaxError");
+    });
+    it("cannot be called without new", () => {
+      const p = pageAt();
+      expect(thrown(() => (p.WebSocket as unknown as (url: string) => void)("/ws"))).toBeInstanceOf(TypeError);
+      expect(p.posted).toEqual([]);
+    });
+    it("offers the subprotocols a page names, from one string or anything that can be gone through", () => {
+      const p = pageAt();
+      const offered = (protocols: unknown) => socketOf(p, "/ws", protocols).message.socket.protocols;
+      expect(offered("chat")).toEqual(["chat"]);
+      expect(offered(["chat", "v2.chat"])).toEqual(["chat", "v2.chat"]);
+      expect(offered([])).toEqual([]);
+      expect(offered(undefined)).toEqual([]);
+      expect(offered(new Set(["a", "b"]))).toEqual(["a", "b"]);
+      expect(offered((function* () {
+        yield "x";
+        yield "y";
+      })())).toEqual(["x", "y"]);
+      expect(offered([1, true, { toString: () => "named" }])).toEqual(["1", "true", "named"]);
+      // Every character a token may have, and case kept: "chat" and "Chat" are two.
+      expect(offered(["!#$%&'*+-.^_`|~09AZaz", "chat", "Chat"])).toEqual(["!#$%&'*+-.^_`|~09AZaz", "chat", "Chat"]);
+      // A String object is gone through letter by letter, as a browser does with it.
+      expect(offered(new String("ab"))).toEqual(["a", "b"]);
+    });
+    it("refuses subprotocols that are not valid with a SyntaxError, before anything is asked of the editor", () => {
+      const p = pageAt();
+      for (const bad of [["a b"], ["a", "a"], [""], "", "a,b", ["a/b"], ["caf\u00e9"], ["a\u0000"], ['"a"'], ["a", "b", "a"], [null, null], [{}]]) {
+        const e = thrown(() => new p.WebSocket("/ws", bad));
+        expect(e, JSON.stringify(bad)).toBeInstanceOf(DOMException);
+        expect([e!.name, e!.code], JSON.stringify(bad)).toEqual(["SyntaxError", 12]);
+      }
+      expect(p.posted).toEqual([]);
+      expect(kept(p)).toEqual([]);
+      // The address is looked at first: for one that is not the box's, the browser's own says what is wrong.
+      expect(new p.WebSocket("wss://example.com/", ["a", "a"])).toBeInstanceOf(StandInNative);
+    });
+    it("asks for more than the editor takes where a browser has no bound, and such a socket is then refused by the editor", () => {
+      const p = pageAt();
+      // A browser offers any number of subprotocols of any length, and takes an address of any length.
+      const many = socketOf(p, "/ws", Array.from({ length: 17 }, (_, i) => `p${i}`)).message.socket;
+      const long = socketOf(p, "/ws", ["x".repeat(101)]).message.socket;
+      const far = socketOf(p, `/${"x".repeat(8192)}`).message.socket;
+      for (const asked of [many, long, far]) expect(checkSocket(asked)).toBeNull();
+      // Up to the bounds they are taken.
+      expect(checkSocket(socketOf(p, `/${"x".repeat(8191)}`, [...Array.from({ length: 15 }, (_, i) => `p${i}`), "x".repeat(100)]).message.socket)).not.toBeNull();
+    });
+    it("takes the usual port for port 0, and keeps a name and password out of what it asks for", () => {
+      const p = pageAt();
+      // Odd corners, as they are: a browser refuses to connect to port 0, and never sends a name or password either.
+      expect(socketOf(p, "ws://localhost:0/x").message.socket).toMatchObject({ port: 80, path: "/x" });
+      const named = socketOf(p, "ws://user:secret@localhost:3000/x");
+      expect(named.message.socket).toEqual({ port: 3000, path: "/x", protocols: [] });
+      expect(named.socket.url).toBe("ws://user:secret@localhost:3000/x");
+    });
+  });
+
+  describe("the socket as a script finds it", () => {
+    it("says what a new socket says, and none of it can be set", () => {
+      const p = pageAt();
+      const { socket } = socketOf(p, "/ws?x=1", ["chat"]);
+      expect([socket.url, socket.readyState, socket.protocol, socket.extensions, socket.bufferedAmount, socket.binaryType]).toEqual(["wss://preview.example/ws?x=1", 0, "", "", 0, "blob"]);
+      const s = socket as unknown as Record<string, unknown>;
+      for (const name of ["url", "readyState", "protocol", "extensions", "bufferedAmount", "CONNECTING", "OPEN", "CLOSING", "CLOSED"]) {
+        const before = s[name];
+        expect(thrown(() => (s[name] = "changed")), name).toBeInstanceOf(TypeError);
+        expect(s[name], name).toBe(before);
+      }
+      // Asked of something that is no socket, they throw as a browser's do.
+      for (const name of ["url", "readyState", "protocol", "onopen"]) expect(thrown(() => (p.WebSocket.prototype as unknown as Record<string, unknown>)[name]), name).toBeInstanceOf(TypeError);
+      expect(thrown(() => p.WebSocket.prototype.send.call({} as WebSocket, "x"))).toBeInstanceOf(TypeError);
+      expect(thrown(() => p.WebSocket.prototype.close.call({} as WebSocket))).toBeInstanceOf(TypeError);
+    });
+    it("has the four states by name on the class, on its prototype and on every socket", () => {
+      const p = pageAt();
+      const { socket } = socketOf(p);
+      for (const where of [p.WebSocket, p.WebSocket.prototype, socket]) expect([where.CONNECTING, where.OPEN, where.CLOSING, where.CLOSED]).toEqual([0, 1, 2, 3]);
+    });
+    it("is a WebSocket and an EventTarget to instanceof, as is one of the browser's own, and nothing else is", () => {
+      const p = pageAt();
+      const { socket } = socketOf(p);
+      const WS = p.WebSocket;
+      expect([socket instanceof WS, socket instanceof EventTarget, socket.constructor === WS, Object.getPrototypeOf(socket) === WS.prototype]).toEqual([true, true, true, true]);
+      expect(new WS("wss://example.com/") instanceof WS).toBe(true);
+      expect(new StandInNative("", []) instanceof WS).toBe(true);
+      for (const other of [{}, null, undefined, 5, "ws", new EventTarget(), WS, WS.prototype, Object.create(null)]) expect((other as unknown) instanceof WS).toBe(false);
+      // Something made from its prototype counts, as with any class.
+      expect(Object.create(WS.prototype) instanceof WS).toBe(true);
+      // One of the page's is not one of the browser's own: a page has no name for that class any more.
+      expect(socket instanceof StandInNative).toBe(false);
+    });
+    it("can be extended, and what a page changes on its prototype holds for every socket of the box", async () => {
+      const p = pageAt();
+      class Chat extends p.WebSocket {
+        constructor(room: string) {
+          super(`/chat/${room}`, ["chat"]);
+        }
+        greet(): void {
+          this.send("hello");
+        }
+      }
+      const socket = new Chat("lobby");
+      const { message, port } = p.posted.at(-1)!;
+      ports.push(port);
+      expect(message.socket).toEqual({ port: 8000, path: "/chat/lobby", protocols: ["chat"] });
+      expect([socket instanceof Chat, socket instanceof p.WebSocket, socket.constructor === Chat, socketOf(p).socket instanceof Chat]).toEqual([true, true, true, false]);
+      const got = heard(port);
+      const open = once(socket, "open");
+      port.postMessage({ type: "open", protocol: "chat" });
+      await open;
+      // A page that wraps send() for every socket (as tools that watch a page's sockets do) sees it called.
+      const sent: unknown[] = [];
+      const real = p.WebSocket.prototype.send;
+      p.WebSocket.prototype.send = function (this: WebSocket, data: never) {
+        sent.push(data);
+        return real.call(this, data);
+      };
+      socket.greet();
+      expect(await got.until(1)).toEqual([{ type: "send", data: "hello" }]);
+      expect(sent).toEqual(["hello"]);
+    });
+    // A page's class that extends WebSocket, used for an address that is not the box's: the script gives back one of
+    // the browser's own in place of the page's object, so it is not of the page's class and has none of its methods
+    // (socket.greet is not a function). A browser's own gives an object of the page's class for any address. It
+    // breaks a library that extends WebSocket (wrappers that add reconnecting or a protocol of their own) when the
+    // page uses it for another site. Seen in Chrome too (npm run check:ws).
+    fault("gives a class that extends it an object of that class for an address that is not the box's, too", () => {
+      const p = pageAt();
+      class Chat extends p.WebSocket {
+        greet(): string {
+          return "hello";
+        }
+      }
+      const socket = new Chat("wss://example.com/chat");
+      expect([typeof socket.greet, Object.getPrototypeOf(socket) === Chat.prototype]).toEqual(["function", true]);
+    });
+    // The same class's own `instanceof` is the script's (it is inherited): any socket of the browser's own counts as
+    // one of the page's class, whether that class made it or not. In a browser only what the class made does.
+    fault("does not count a socket of the browser's own as one of a page's class that extends it", () => {
+      const p = pageAt();
+      class Chat extends p.WebSocket {}
+      expect(new StandInNative("", []) instanceof Chat).toBe(false);
+    });
+    // To a script that asks what it is (Object.prototype.toString), a socket of the page's says "[object EventTarget]"
+    // and its class is named PreviewWebSocket; a browser's own says "[object WebSocket]" and WebSocket. It breaks code
+    // that tells a WebSocket by that text or name (some libraries that pass sockets about, and logs).
+    fault('says "[object WebSocket]" when asked what it is, and its class is named WebSocket', () => {
+      const p = pageAt();
+      expect([Object.prototype.toString.call(socketOf(p).socket), p.WebSocket.name]).toEqual(["[object WebSocket]", "WebSocket"]);
+    });
+    // What a class makes is not enumerable: `for (key in socket)` and Object.keys(WebSocket.prototype) show none of
+    // url, readyState, send, close, onopen …, where a browser's own shows them all. It breaks code that copies or
+    // wraps a socket by going through its properties (some mocks and proxies do).
+    fault("shows its properties to a script that goes through them, as a browser's own does", () => {
+      const p = pageAt();
+      const shown: string[] = [];
+      for (const key in socketOf(p).socket) shown.push(key);
+      expect(shown).toEqual(expect.arrayContaining(["url", "readyState", "bufferedAmount", "extensions", "protocol", "binaryType", "onopen", "onmessage", "onerror", "onclose", "send", "close", "CONNECTING", "OPEN", "CLOSING", "CLOSED"]));
+    });
+    // The script's own method for a page that leaves is on the prototype, where a page can see and call it
+    // (socket._leave()): calling it ends the socket for the editor without the page being told. A browser's own
+    // WebSocket has no such thing.
+    fault("has nothing of its own that a page can call", () => {
+      const p = pageAt();
+      expect(Object.getOwnPropertyNames(p.WebSocket.prototype).filter((name) => !["constructor", "url", "readyState", "bufferedAmount", "extensions", "protocol", "binaryType", "onopen", "onmessage", "onerror", "onclose", "send", "close", "CONNECTING", "OPEN", "CLOSING", "CLOSED"].includes(name))).toEqual([]);
+    });
+  });
+
+  describe("what the editor says on the port, and what the page is told", () => {
+    it("goes through the states a page can see: connecting, open, closing, closed", async () => {
+      const p = pageAt();
+      const { socket, port } = socketOf(p);
+      const seen = told(socket);
+      expect(socket.readyState).toBe(0);
+      port.postMessage({ type: "open", protocol: "chat" });
+      await once(socket, "open");
+      expect([socket.readyState, socket.protocol]).toEqual([1, "chat"]);
+      socket.close(3000, "done");
+      expect(socket.readyState).toBe(2);
+      port.postMessage({ type: "close", code: 3000, reason: "done", clean: true });
+      await once(socket, "close");
+      expect(socket.readyState).toBe(3);
+      expect(seen).toEqual(["open (state 1)", 'close 3000 "done" true (state 3)']);
+      // Closed is for good: nothing more is told, and nothing more is said to the editor.
+      socket.close();
+      socket.send("x");
+      expect(socket.readyState).toBe(3);
+    });
+    it("tells a socket that could not be opened as an error, then a close with 1006, both when it is closed already", async () => {
+      const p = pageAt();
+      const { socket, port } = socketOf(p);
+      const seen = told(socket);
+      port.postMessage({ type: "close", code: 1006, reason: "", clean: false });
+      await once(socket, "close");
+      expect(seen).toEqual(["error (state 3)", 'close 1006 "" false (state 3)']);
+    });
+    it("gives the events with the classes and fields of a browser's own", async () => {
+      const p = pageAt();
+      const { socket, port } = socketOf(p, "ws://localhost:5173/hmr");
+      const events: Event[] = [];
+      for (const type of ["open", "message", "error", "close"]) socket.addEventListener(type, (e) => events.push(e));
+      port.postMessage({ type: "open", protocol: "" });
+      port.postMessage({ type: "message", data: "text" });
+      port.postMessage({ type: "close", code: 1006, reason: "", clean: false });
+      await once(socket, "close");
+      const [open, message, error, close] = events as [Event, MessageEvent, Event, CloseEvent];
+      expect(events.map((e) => [e.type, e.constructor.name, e.target === socket, e.bubbles, e.cancelable])).toEqual([
+        ["open", "Event", true, false, false],
+        ["message", "MessageEvent", true, false, false],
+        ["error", "Event", true, false, false],
+        ["close", "CloseEvent", true, false, false],
+      ]);
+      expect(open instanceof Event && message instanceof MessageEvent && close instanceof CloseEvent).toBe(true);
+      // A message says where it came from: the socket's address, as an origin.
+      expect([message.data, message.origin, message.lastEventId, message.source, message.ports]).toEqual(["text", "ws://localhost:5173", "", null, []]);
+      expect([close.code, close.reason, close.wasClean]).toEqual([1006, "", false]);
+      // Cannot be matched: an event a script makes is never trusted.
+      expect([open.isTrusted, message.isTrusted, error.isTrusted, close.isTrusted]).toEqual([false, false, false, false]);
+    });
+    it("gives bytes as a Blob or as an ArrayBuffer, as the page said when they came", async () => {
+      const p = pageAt();
+      const { socket, port } = await openOf(p);
+      const got: unknown[] = [];
+      socket.addEventListener("message", (e) => got.push(e.data));
+      const bytes = () => enc("bytes").buffer;
+      port.postMessage({ type: "message", data: bytes() });
+      socket.binaryType = "arraybuffer";
+      port.postMessage({ type: "message", data: bytes() });
+      port.postMessage({ type: "message", data: new ArrayBuffer(0) });
+      port.postMessage({ type: "message", data: "" });
+      // What the page says counts when a message arrives, not when it was sent: the first was on its way already.
+      while (got.length < 4) await once(socket, "message");
+      expect(got.map((d) => (typeof d === "string" ? `text "${d}"` : `${(d as object).constructor.name} of ${(d as Blob).size ?? (d as ArrayBuffer).byteLength}`))).toEqual(["ArrayBuffer of 5", "ArrayBuffer of 5", "ArrayBuffer of 0", 'text ""']);
+      socket.binaryType = "blob";
+      port.postMessage({ type: "message", data: bytes() });
+      await once(socket, "message");
+      const blob = got.at(-1) as Blob;
+      expect([blob instanceof Blob, blob.size, blob.type, await blob.text()]).toEqual([true, 5, "", "bytes"]);
+    });
+    it("takes the subprotocol from the editor's word, and whatever that is, as text", async () => {
+      const p = pageAt();
+      for (const [said, protocol] of [["chat", "chat"], [undefined, ""], [null, ""], [0, ""], [5, "5"], [["a", "b"], "a,b"]] as const) {
+        const { socket, port } = socketOf(p);
+        port.postMessage({ type: "open", protocol: said });
+        await once(socket, "open");
+        expect(socket.protocol, String(said)).toBe(protocol);
+      }
+    });
+    it("is opened once: a second open changes nothing, and a message before the first is not given", async () => {
+      const p = pageAt();
+      const { socket, port } = socketOf(p);
+      const seen = told(socket);
+      port.postMessage({ type: "message", data: "too early" });
+      port.postMessage({ type: "open", protocol: "first" });
+      port.postMessage({ type: "open", protocol: "second" });
+      port.postMessage({ type: "message", data: "in time" });
+      await once(socket, "message");
+      expect(seen).toEqual(["open (state 1)", "message in time"]);
+      expect(socket.protocol).toBe("first");
+    });
+    it("is closed once: what comes after the editor's close is not for the page", async () => {
+      const p = pageAt();
+      const { socket, port } = await openOf(p);
+      const seen = told(socket);
+      port.postMessage({ type: "close", code: 1000, reason: "bye", clean: true });
+      port.postMessage({ type: "close", code: 1001, reason: "again", clean: true });
+      port.postMessage({ type: "message", data: "late" });
+      port.postMessage({ type: "open", protocol: "late" });
+      await once(socket, "close");
+      await settle();
+      expect(seen).toEqual(['close 1000 "bye" true (state 3)']);
+      expect([socket.readyState, socket.protocol]).toEqual([3, ""]);
+    });
+    it("makes a close of whatever the editor's close says, and never throws for it", async () => {
+      const p = pageAt();
+      // What the editor said, and the page's close event: an error is told first unless it was clean.
+      const cases: [object, string[]][] = [
+        [{ type: "close", code: 1005, reason: "", clean: true }, ['close 1005 "" true (state 3)']],
+        [{ type: "close", code: 4999, reason: "\u2603", clean: true }, ['close 4999 "\u2603" true (state 3)']],
+        [{ type: "close" }, ["error (state 3)", 'close 1006 "" false (state 3)']],
+        [{ type: "close", clean: true }, ['close 1006 "" true (state 3)']],
+        [{ type: "close", code: 0, reason: null, clean: 0 }, ["error (state 3)", 'close 1006 "" false (state 3)']],
+        [{ type: "close", code: "4000", reason: 5, clean: "yes" }, ['close 4000 "5" true (state 3)']],
+        [{ type: "close", code: "abc", reason: {}, clean: false }, ["error (state 3)", 'close 1006 "[object Object]" false (state 3)']],
+        [{ type: "close", code: NaN, reason: undefined, clean: 1 }, ['close 1006 "" true (state 3)']],
+        // A code that is no code is cut to sixteen bits, as any CloseEvent's is.
+        [{ type: "close", code: 70000, reason: "", clean: true }, [`close ${70000 & 0xffff} "" true (state 3)`]],
+      ];
+      for (const [said, expected] of cases) {
+        const { socket, port } = await openOf(p);
+        const seen = told(socket);
+        port.postMessage(said);
+        await once(socket, "close");
+        expect(seen, JSON.stringify(said)).toEqual(expected);
+      }
+      expect(kept(p)).toEqual([]);
+    });
+    it("lets pass what is nothing the editor says", async () => {
+      const p = pageAt();
+      const { socket, port } = await openOf(p);
+      const seen = told(socket);
+      for (const odd of [null, undefined, 5, "open", [], {}, { type: "send", data: "x" }, { type: "OPEN" }, { type: 5 }, { data: "x" }]) port.postMessage(odd);
+      port.postMessage({ type: "message", data: "after" });
+      await once(socket, "message");
+      expect(seen).toEqual(["message after"]);
+      expect(socket.readyState).toBe(1);
+    });
+    it("makes of a message that is neither text nor bytes what it can, as it is now", async () => {
+      const p = pageAt();
+      const { socket, port } = await openOf(p);
+      const got: unknown[] = [];
+      socket.addEventListener("message", (e) => got.push(e.data));
+      // The editor sends only text and ArrayBuffers (SocketDown). Anything else is not checked by the script.
+      port.postMessage({ type: "message", data: 42 });
+      port.postMessage({ type: "message" });
+      while (got.length < 2) await once(socket, "message");
+      socket.binaryType = "arraybuffer";
+      port.postMessage({ type: "message", data: { odd: true } });
+      await once(socket, "message");
+      expect([await (got[0] as Blob).text(), await (got[1] as Blob).text(), got[2]]).toEqual(["42", "undefined", { odd: true }]);
+    });
+    it("is not told when the editor's end of the port goes with no goodbye: it stays as it was (the editor always says goodbye first)", async () => {
+      const p = pageAt();
+      const { socket, port } = await openOf(p);
+      const seen = told(socket);
+      port.close();
+      await settle(30);
+      expect(seen).toEqual([]);
+      expect(socket.readyState).toBe(1);
+      expect(thrown(() => socket.send("into nothing"))).toBeNull();
+      // And it is still kept for the page's leaving.
+      expect(kept(p)).toEqual([socket]);
+    });
+  });
+
+  describe("handlers set by name", () => {
+    it("keeps one of each, gives back what was set, and takes only a function", async () => {
+      const p = pageAt();
+      const { socket, port } = socketOf(p);
+      const seen: string[] = [];
+      expect([socket.onopen, socket.onmessage, socket.onerror, socket.onclose]).toEqual([null, null, null, null]);
+      const first = () => seen.push("first");
+      const second = function (this: unknown, e: Event) {
+        seen.push(`second, with this the socket: ${this === socket}, and an ${e.constructor.name}`);
+      };
+      socket.onopen = first;
+      expect(socket.onopen).toBe(first);
+      socket.onopen = second;
+      expect(socket.onopen).toBe(second);
+      for (const no of ["text", 5, {}, undefined, null]) {
+        socket.onmessage = () => seen.push("message");
+        socket.onmessage = no as never;
+        expect(socket.onmessage, String(no)).toBeNull();
+      }
+      socket.onerror = () => seen.push("error");
+      socket.onclose = () => seen.push("close");
+      port.postMessage({ type: "open", protocol: "" });
+      port.postMessage({ type: "message", data: "x" });
+      port.postMessage({ type: "close", code: 1006, reason: "", clean: false });
+      await once(socket, "close");
+      expect(seen).toEqual(["second, with this the socket: true, and an Event", "error", "close"]);
+    });
+    it("is called among the listeners in the order of adding, when it was set once", async () => {
+      const p = pageAt();
+      const { socket, port } = socketOf(p);
+      const seen: string[] = [];
+      socket.addEventListener("open", () => seen.push("listener before"));
+      socket.onopen = () => seen.push("handler");
+      socket.addEventListener("open", () => seen.push("listener after"));
+      port.postMessage({ type: "open", protocol: "" });
+      await once(socket, "open");
+      expect(seen).toEqual(["listener before", "handler", "listener after"]);
+    });
+    // Replacing a handler (socket.onmessage = other) takes the old one off and adds the new one at the end, so it is
+    // called after listeners that were added after the first. In a browser a handler keeps the place it had when it
+    // was first set. It matters to a page that sets onmessage again at each reconnect or state and counts on it
+    // running before its listeners. Seen in Chrome too (npm run check:ws).
+    fault("keeps a handler's place among the listeners when it is replaced", async () => {
+      const p = pageAt();
+      const { socket, port } = socketOf(p);
+      const seen: string[] = [];
+      socket.onopen = () => seen.push("first handler");
+      socket.addEventListener("open", () => seen.push("listener"));
+      socket.onopen = () => seen.push("second handler");
+      port.postMessage({ type: "open", protocol: "" });
+      await once(socket, "open");
+      expect(seen).toEqual(["second handler", "listener"]);
+    });
+    // The handler is added as a listener of its own, and a listener is added only once. A function that is both a
+    // listener and the handler is called once where a browser calls it twice; and taking the handler off
+    // (socket.onmessage = null) takes the listener off with it, where a browser leaves the listener. The second half
+    // is the one that hurts: a page that clears onmessage loses a listener it never removed.
+    fault("keeps a listener when the same function was also the handler and the handler is taken off", async () => {
+      const p = pageAt();
+      const { socket, port } = await openOf(p);
+      let calls = 0;
+      const both = () => void calls++;
+      socket.addEventListener("message", both);
+      socket.onmessage = both;
+      socket.onmessage = null;
+      port.postMessage({ type: "message", data: "x" });
+      await once(socket, "message");
+      expect(calls).toBe(1);
+    });
+  });
+
+  describe("what the page sends", () => {
+    it("hands each kind of data to the editor as text or as bytes of their own, in the order sent", async () => {
+      const p = pageAt();
+      const { socket, port } = await openOf(p);
+      const got = heard(port);
+      const bytes = enc("abcdefgh");
+      const sent: [unknown, string][] = [
+        ["text", "text"],
+        ["", ""],
+        [bytes.buffer, "bytes abcdefgh"],
+        [bytes, "bytes abcdefgh"],
+        [bytes.subarray(2, 5), "bytes cde"],
+        [new DataView(bytes.buffer, 1, 3), "bytes bcd"],
+        [new Uint16Array(bytes.buffer, 2, 2), "bytes cdef"],
+        [new Uint8Array(0), "bytes "],
+        [new Blob(["a ", "blob"]), "bytes a blob"],
+        [new Blob([]), "bytes "],
+        [42, "42"],
+        [null, "null"],
+        [{ toString: () => "an object" }, "an object"],
+        ["h\u00e9llo \ud83d\ude00", "h\u00e9llo \ud83d\ude00"],
+        ["last", "last"],
+      ];
+      for (const [data] of sent) socket.send(data as never);
+      const all = (await got.until(sent.length)) as { type: string; data: string | ArrayBuffer }[];
+      expect(all.map((m) => (typeof m.data === "string" ? m.data : `bytes ${new TextDecoder().decode(m.data)}`))).toEqual(sent.map(([, as]) => as));
+      // Each is something the editor takes, and bytes arrive as an ArrayBuffer whatever they were.
+      for (const m of all) {
+        expect(m.type).toBe("send");
+        expect(checkSocketUp(m)).not.toBeNull();
+        expect(typeof m.data === "string" || m.data instanceof ArrayBuffer).toBe(true);
+      }
+      // The page keeps what it sent.
+      expect(new TextDecoder().decode(bytes)).toBe("abcdefgh");
+    });
+    it("sends the bytes as they were when send() was called, whatever the page does with them afterwards", async () => {
+      const p = pageAt();
+      const { socket, port } = await openOf(p);
+      const got = heard(port);
+      const bytes = enc("before");
+      socket.send(bytes);
+      socket.send(bytes.buffer);
+      bytes.set(enc("AFTER!"));
+      const all = (await got.until(2)) as { data: ArrayBuffer }[];
+      expect(all.map((m) => new TextDecoder().decode(m.data))).toEqual(["before", "before"]);
+    });
+    it("throws while connecting, and says nothing once the socket is closing or closed", async () => {
+      const p = pageAt();
+      const { socket, port } = socketOf(p);
+      const got = heard(port);
+      const early = thrown(() => socket.send("early"));
+      expect(early).toBeInstanceOf(DOMException);
+      expect([early!.name, early!.code]).toEqual(["InvalidStateError", 11]);
+      port.postMessage({ type: "open", protocol: "" });
+      await once(socket, "open");
+      socket.close(1000);
+      expect(thrown(() => socket.send("while closing"))).toBeNull();
+      port.postMessage({ type: "close", code: 1000, reason: "", clean: true });
+      await once(socket, "close");
+      expect(thrown(() => socket.send("when closed"))).toBeNull();
+      await settle();
+      expect(got.got).toEqual([{ type: "close", code: 1000, reason: "" }]);
+    });
+    it("drops a Blob that cannot be read, and sends what follows", async () => {
+      const p = pageAt();
+      const { socket, port } = await openOf(p);
+      const got = heard(port);
+      const broken = Object.assign(new Blob(["x"]), { arrayBuffer: () => Promise.reject(new Error("gone")) });
+      socket.send(broken);
+      socket.send("after");
+      expect(await got.until(1)).toEqual([{ type: "send", data: "after" }]);
+      expect(socket.readyState).toBe(1);
+    });
+    it("says 0 for bufferedAmount, where the browser's own counts", async () => {
+      const p = pageAt();
+      const { socket } = await openOf(p);
+      socket.send("x".repeat(100000));
+      expect(socket.bufferedAmount).toBe(0);
+      socket.close();
+      socket.send("more");
+      // A browser's own goes on counting what is sent after close(), too.
+      expect(socket.bufferedAmount).toBe(0);
+    });
+    // The fault recorded with the script when it was made a module (preview-parts.test.ts): a message is handed
+    // over a moment after send() returns, and only if the socket is still open then. So send("x") followed by
+    // close() drops the message: the page sees nothing wrong, the server never gets it. A browser sends what was
+    // given to send() before its goodbye. It breaks every "say one last thing and close": a final save, a "leave"
+    // or "unsubscribe" message, a request sent by code that closes when done. Seen in Chrome too
+    // (npm run check:ws), and against a real server in preview-ws-end-to-end.test.ts.
+    for (const [kind, data] of [["text", "last"], ["bytes", enc("last")], ["a Blob", new Blob(["last"])]] as const) {
+      fault(`hands ${kind} sent just before close() to the editor, before the goodbye`, async () => {
+        const p = pageAt();
+        const { socket, port } = await openOf(p);
+        const got = heard(port);
+        socket.send(data);
+        socket.close();
+        await got.until(1);
+        await settle();
+        expect(got.got.map((m) => (m as { type: string }).type)).toEqual(["send", "close"]);
+      });
+    }
+    fault("hands over what was sent before the editor's close arrived, when the page closes in the same turn", async () => {
+      // The same fault from the other side: sent in the open handler, closed in the open handler.
+      const p = pageAt();
+      const { socket, port } = socketOf(p);
+      const got = heard(port);
+      socket.onopen = () => {
+        socket.send("hello and goodbye");
+        socket.close(1000);
+      };
+      port.postMessage({ type: "open", protocol: "" });
+      await got.until(1);
+      await settle();
+      expect(got.got).toEqual([{ type: "send", data: "hello and goodbye" }, { type: "close", code: 1000, reason: "" }]);
+    });
+  });
+
+  describe("what the page closes", () => {
+    it("says goodbye to the editor with the code and reason given, after what was sent a moment before", async () => {
+      const p = pageAt();
+      const { socket, port } = await openOf(p);
+      const got = heard(port);
+      socket.send(new Blob(["read first"]));
+      await got.until(1);
+      socket.close(3000, "done \u2603");
+      socket.close(4000, "again");
+      expect(socket.readyState).toBe(2);
+      const all = await got.until(2);
+      await settle();
+      expect(all.slice(1)).toEqual([{ type: "close", code: 3000, reason: "done \u2603" }]);
+      expect(checkSocketUp(all[1])).not.toBeNull();
+    });
+    it("takes 1000 and 3000 to 4999 for a code, and a reason of at most 123 bytes, and says which is wrong", async () => {
+      const p = pageAt();
+      const { socket, port } = await openOf(p);
+      const got = heard(port);
+      for (const code of [0, 1, 999, 1001, 1005, 1006, 1015, 2999, 5000, 65535, 65536, -1, NaN, Infinity, null]) {
+        const e = thrown(() => socket.close(code as number));
+        expect(e, String(code)).toBeInstanceOf(DOMException);
+        expect([e!.name, e!.code], String(code)).toEqual(["InvalidAccessError", 15]);
+      }
+      for (const reason of ["x".repeat(124), "\u00e9".repeat(62), "\u2603".repeat(42), "\ud83d\ude00".repeat(31)]) {
+        const e = thrown(() => socket.close(1000, reason));
+        expect([e?.name, e?.code], reason.slice(0, 3)).toEqual(["SyntaxError", 12]);
+      }
+      // The code is looked at first, and nothing was said or changed by any of it.
+      expect(thrown(() => socket.close(1001, "x".repeat(124)))?.name).toBe("InvalidAccessError");
+      expect(socket.readyState).toBe(1);
+      // The longest reason that may be given: 123 bytes, in letters of one, two, three and four bytes.
+      for (const reason of ["x".repeat(123), "\u00e9".repeat(61) + "x", "\u2603".repeat(41), "\ud83d\ude00".repeat(30) + "xyz"]) {
+        const s = await openOf(p);
+        const said = heard(s.port);
+        s.socket.close(4999, reason);
+        expect(await said.until(1)).toEqual([{ type: "close", code: 4999, reason }]);
+        expect(checkSocketUp(said.got[0])).not.toBeNull();
+      }
+      await settle();
+      expect(got.got).toEqual([]);
+    });
+    it("takes a reason as text is taken, and none for none", async () => {
+      const p = pageAt();
+      for (const [reason, as] of [[undefined, ""], [null, "null"], [5, "5"], ["", ""], [{ toString: () => "named" }, "named"]] as const) {
+        const { socket, port } = await openOf(p);
+        const got = heard(port);
+        socket.close(1000, reason as never);
+        expect(await got.until(1), String(reason)).toEqual([{ type: "close", code: 1000, reason: as }]);
+      }
+      // Half a surrogate pair is counted as the three bytes it is sent as (the editor sends it as the replacement character).
+      const { socket } = await openOf(p);
+      expect(thrown(() => socket.close(1000, "\ud83d".repeat(41)))).toBeNull();
+      expect(thrown(() => (socketOf(p).socket.close(1000, "\ud83d".repeat(42)), 0))?.name).toBe("SyntaxError");
+    });
+    it("can be closed while connecting: it is closing at once, is never opened, and ends as the editor says", async () => {
+      const p = pageAt();
+      const { socket, port } = socketOf(p);
+      const got = heard(port);
+      const seen = told(socket);
+      socket.close(3001, "changed my mind");
+      expect(socket.readyState).toBe(2);
+      expect(thrown(() => socket.send("x"))).toBeNull();
+      expect(await got.until(1)).toEqual([{ type: "close", code: 3001, reason: "changed my mind" }]);
+      // The editor may still open it (the connection was already being made): the page is not told.
+      port.postMessage({ type: "open", protocol: "chat" });
+      port.postMessage({ type: "message", data: "x" });
+      await settle();
+      expect([seen, socket.readyState, socket.protocol]).toEqual([[], 2, ""]);
+      port.postMessage({ type: "close", code: 1006, reason: "", clean: false });
+      await once(socket, "close");
+      expect(seen).toEqual(["error (state 3)", 'close 1006 "" false (state 3)']);
+    });
+    it("gives no messages to a page once it has called close()", async () => {
+      const p = pageAt();
+      const { socket, port } = await openOf(p);
+      const seen = told(socket);
+      socket.close(1000);
+      port.postMessage({ type: "message", data: "on its way when the page closed" });
+      port.postMessage({ type: "close", code: 1000, reason: "", clean: true });
+      await once(socket, "close");
+      expect(seen).toEqual(['close 1000 "" true (state 3)']);
+    });
+  });
+
+  describe("a page with no service worker in charge of it", () => {
+    it("has sockets that fail as any that could not be opened: an error and a close with 1006, after the script that made them", async () => {
+      const p = pageAt(undefined, false);
+      const socket = new p.WebSocket("/ws", ["chat"]);
+      const seen = told(socket);
+      expect([socket.readyState, socket.url]).toEqual([0, "wss://preview.example/ws"]);
+      expect(thrown(() => socket.send("x"))?.name).toBe("InvalidStateError");
+      await once(socket, "close");
+      expect(seen).toEqual(["error (state 3)", 'close 1006 "" false (state 3)']);
+      expect(thrown(() => socket.close())).toBeNull();
+      expect(kept(p)).toEqual([]);
+    });
+    it("can be closed before it has failed, and fails all the same", async () => {
+      const p = pageAt(undefined, false);
+      const socket = new p.WebSocket("/ws");
+      const seen = told(socket);
+      socket.close();
+      expect(socket.readyState).toBe(2);
+      await once(socket, "close");
+      expect(seen).toEqual(["error (state 3)", 'close 1006 "" false (state 3)']);
+    });
+    it("still refuses what is not valid, and still leaves other addresses to the browser's own", () => {
+      const p = pageAt(undefined, false);
+      expect(thrown(() => new p.WebSocket("/ws", ["a", "a"]))?.name).toBe("SyntaxError");
+      expect(new p.WebSocket("wss://example.com/")).toBeInstanceOf(StandInNative);
+    });
+    // Such a socket fails as soon as the script that made it has ended (a microtask), where a browser's own tells
+    // nothing before the page's loop has turned (a task). A page that makes a socket, waits on a promise that is
+    // already settled, and only then adds its listeners is told of the failure in a browser, and of nothing here.
+    // It is a narrow case: a page of the box has a service worker in charge of it but for its first moments.
+    fault("tells of the failure only after the page's loop has turned, as a browser does", async () => {
+      const p = pageAt(undefined, false);
+      const socket = new p.WebSocket("/ws");
+      await Promise.resolve();
+      await Promise.resolve();
+      const seen = told(socket);
+      await settle();
+      expect(seen).toEqual(["error (state 3)", 'close 1006 "" false (state 3)']);
+    });
+  });
+
+  describe("when the page goes away, and what is kept until then", () => {
+    it("says goodbye with 1000 for every socket that is open or connecting, and lets go of its port", async () => {
+      const p = pageAt();
+      const connecting = socketOf(p, "/connecting");
+      const open = await openOf(p, "/open");
+      const closing = await openOf(p, "/closing");
+      const heardOf = [connecting, open, closing].map((s) => heard(s.port));
+      const gone = [connecting, open, closing].map((s) => new Promise((resolve) => s.port.addEventListener("close", resolve)));
+      closing.socket.close(3000, "its own goodbye");
+      await heardOf[2]!.until(1);
+      p.listeners.get("pagehide")!({} as never);
+      await Promise.all(gone);
+      expect(heardOf.map((h) => h.got)).toEqual([[{ type: "close", code: 1000, reason: "" }], [{ type: "close", code: 1000, reason: "" }], [{ type: "close", code: 3000, reason: "its own goodbye" }]]);
+      for (const h of heardOf) for (const m of h.got) expect(checkSocketUp(m)).not.toBeNull();
+      // A second leaving finds nothing to do.
+      expect(kept(p)).toEqual([]);
+    });
+    it("does not tell the page: its sockets say what they said, and a page that is kept and shown again has sockets that go nowhere", async () => {
+      const p = pageAt();
+      const { socket } = await openOf(p);
+      const seen = told(socket);
+      // A page put aside for the back and forward buttons is told pagehide with `persisted`, and may be shown again.
+      p.listeners.get("pagehide")!({ persisted: true } as never);
+      await settle();
+      expect([seen, socket.readyState]).toEqual([[], 1]);
+      expect(thrown(() => socket.send("into nothing"))).toBeNull();
+    });
+    it("keeps a socket only while it is not closed, however it ends", async () => {
+      const p = pageAt();
+      // Ended by the editor: a goodbye, a failure to open, a drop.
+      for (const said of [{ type: "close", code: 1000, reason: "", clean: true }, { type: "close", code: 1006, reason: "", clean: false }]) {
+        for (const opened of [true, false]) {
+          const { socket, port } = opened ? await openOf(p) : socketOf(p);
+          expect(kept(pageAt())).toEqual([]);
+          port.postMessage(said);
+          await once(socket, "close");
+        }
+      }
+      // Ended by the page, and answered.
+      const closed = await openOf(p);
+      closed.socket.close();
+      closed.port.postMessage({ type: "close", code: 1000, reason: "", clean: true });
+      await once(closed.socket, "close");
+      expect(kept(p)).toEqual([]);
+      // Those that are not over are kept, each once, in the order they were made.
+      const connecting = socketOf(p).socket;
+      const open = (await openOf(p)).socket;
+      const closing = (await openOf(p)).socket;
+      closing.close();
+      expect(kept(p)).toEqual([connecting, open, closing]);
+    });
+    it("has no bound of its own on the sockets of a page: the editor has one", () => {
+      const p = pageAt();
+      const sockets = Array.from({ length: 100 }, (_, i) => socketOf(p, `/s${i}`));
+      expect(p.posted.length).toBe(100);
+      expect(new Set(sockets.map((s) => s.port)).size).toBe(100);
+      expect(kept(p).length).toBe(100);
+    });
+  });
+
+  describe("the console, as far as a page can tell", () => {
+    it("prints as before: the same arguments to the same console, and what it gave back", () => {
+      const p = pageAt();
+      const object = { a: 1 };
+      for (const level of ["log", "info", "warn", "error"]) {
+        const self = { own: level };
+        expect(p.win.console[level]!.call(self, "text", object, 5)).toBe(`printed by ${level}`);
+        const last = p.printed.at(-1)!;
+        expect([last.level, last.self, last.parts.length]).toEqual([level, self, 3]);
+        expect(last.parts[1]).toBe(object);
+        expect(p.win.console[level]!()).toBe(`printed by ${level}`);
+        expect(p.printed.at(-1)!.parts).toEqual([]);
+      }
+      expect(p.win.__previewLog.map((e) => e.level)).toEqual(["log", "log", "log", "log", "warn", "warn", "error", "error"]);
+    });
+    it("leaves the rest of the console as it was", () => {
+      const untouched = pageAt();
+      const debug = untouched.win.console.debug;
+      expect(untouched.win.console.debug!("x")).toBe("printed by debug");
+      expect(untouched.win.console.debug).toBe(debug);
+      expect(untouched.win.__previewLog).toEqual([]);
+    });
+    it("never throws into the page for what it cannot show, and still prints it", () => {
+      const p = pageAt();
+      const hostile: unknown[] = [
+        { toJSON: () => { throw new Error("no"); }, toString: () => { throw new Error("no"); } },
+        { get a(): never { throw new Error("no"); } },
+        new Proxy({}, { get: () => { throw new Error("no"); }, ownKeys: () => { throw new Error("no"); }, getPrototypeOf: () => { throw new Error("no"); } }),
+        Object.create(null),
+        Symbol("sym"),
+        10n,
+        { big: 10n },
+        (() => {
+          const loop: Record<string, unknown> = {};
+          loop.self = loop;
+          return loop;
+        })(),
+        Object.defineProperty(new Error("with a stack that throws"), "stack", { get: () => { throw new Error("no"); } }),
+        undefined,
+        () => 1,
+        new (class {
+          toString(): number {
+            return 5;
+          }
+        })(),
+      ];
+      for (const value of hostile) {
+        expect(thrown(() => p.win.console.log("before", value, "after")), String(typeof value)).toBeNull();
+        expect(p.printed.at(-1)!.parts[1]).toBe(value);
+      }
+      expect(p.printed.length).toBe(hostile.length);
+      expect(p.win.__previewLog.length).toBe(hostile.length);
+      for (const entry of p.win.__previewLog) expect(typeof entry.text).toBe("string");
+    });
+    it("keeps at most a hundred messages of at most five hundred letters each, whatever is printed", () => {
+      const p = pageAt();
+      for (let i = 0; i < 250; i++) p.win.console.warn("x".repeat(5000), i);
+      p.win.console.error("y".repeat(499), "z".repeat(10));
+      expect(p.win.__previewLog.length).toBe(100);
+      expect(p.win.__previewLog.every((e) => e.text.length <= 500)).toBe(true);
+      expect(p.win.__previewLog.at(-1)).toEqual({ level: "error", text: `${"y".repeat(499)} ` });
+      expect(p.printed.length).toBe(251);
+    });
+  });
+});

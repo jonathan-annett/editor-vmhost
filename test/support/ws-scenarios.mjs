@@ -1,0 +1,990 @@
+// What a page does with a WebSocket, and what it sees: the scenarios of the
+// proof of the page's WebSocket (docs/ws-shim-proof.md). Each is run twice
+// against the same server (ws-server.mjs), once on the browser's own
+// WebSocket and once on the preview's, and gives a trace: the events in
+// order with their fields, the socket's state at each, what was thrown. The
+// two traces are then compared.
+//
+// This file is run in Node (test/preview-ws-end-to-end.test.ts) and, as it
+// is, in a page in Chrome (scripts/ws-shim-check.mjs): it imports nothing
+// and uses only what both have.
+
+/** A short mark of some bytes: their number and a sum that changes with any of them and with their order. */
+function mark(bytes) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < bytes.length; i++) h = Math.imul(h ^ bytes[i], 0x01000193) >>> 0;
+  return `${bytes.length} bytes #${h.toString(16)}`;
+}
+/** Bytes that tell their place (as the server's `pattern`). */
+export function pattern(n) {
+  const out = new Uint8Array(n);
+  for (let i = 0; i < n; i++) out[i] = (i * 31 + (i >>> 8)) & 0xff;
+  return out;
+}
+/** Text of exactly `n` bytes that tells its place. */
+const text = (n) => {
+  let s = "";
+  while (s.length < n) s += `${s.length}.`;
+  return s.slice(0, n);
+};
+const short = (s) => (s.length <= 40 ? s : `text of ${s.length} #${mark(new TextEncoder().encode(s)).split("#")[1]}`);
+
+/** What a call did: "ok", or what it threw, by class and name (the words differ from browser to browser). */
+export function tried(fn) {
+  try {
+    fn();
+    return "ok";
+  } catch (e) {
+    return `${e?.constructor?.name}: ${e?.name}`;
+  }
+}
+
+/** Follows a socket: everything the page is told, in order. */
+export function watch(socket) {
+  const trace = [];
+  const reading = [];
+  let waiters = [];
+  const add = (entry) => {
+    trace.push(entry);
+    for (const w of waiters.splice(0)) w();
+  };
+  const told = (e) => ({ event: e.type, class: e.constructor.name, state: socket.readyState, on: e.target === socket && e.currentTarget === socket ? "the socket" : "something else" });
+  socket.addEventListener("open", (e) => add({ ...told(e), protocol: socket.protocol, extensions: socket.extensions }));
+  socket.addEventListener("error", (e) => add(told(e)));
+  socket.addEventListener("close", (e) => add({ ...told(e), code: e.code, reason: e.reason, wasClean: e.wasClean }));
+  socket.addEventListener("message", (e) => {
+    const entry = { ...told(e), origin: e.origin, data: null };
+    if (typeof e.data === "string") entry.data = short(e.data);
+    else if (e.data instanceof ArrayBuffer) entry.data = `ArrayBuffer of ${mark(new Uint8Array(e.data))}`;
+    else if (e.data instanceof Blob) reading.push(e.data.arrayBuffer().then((b) => void (entry.data = `Blob of ${mark(new Uint8Array(b))}`)));
+    else entry.data = `a ${typeof e.data}`;
+    add(entry);
+  });
+  const count = (type) => trace.filter((t) => t.event === type).length;
+  const w = {
+    socket,
+    trace,
+    /** Something the scenario itself saw, put in its place among the events. */
+    note: (what) => add({ note: what }),
+    /** Waits until `enough()` holds, looking again at every event; gives up when the socket has closed. */
+    async until(enough) {
+      while (!enough() && !count("close")) await new Promise((r) => waiters.push(r));
+      return enough();
+    },
+    opened: () => w.until(() => count("open") > 0),
+    messages: (n) => w.until(() => count("message") >= n),
+    closed: async () => {
+      while (!count("close")) await new Promise((r) => waiters.push(r));
+    },
+    /** The trace, once the socket has closed and every Blob was read. */
+    async done() {
+      await w.closed();
+      await Promise.all(reading);
+      waiters = [];
+      return trace;
+    },
+  };
+  return w;
+}
+
+/** Opens a socket, lets `use` work with it once it is open, and gives the trace when it has closed. */
+export async function session(env, path, use, protocols) {
+  const socket = protocols === undefined ? new env.WebSocket(env.at(path)) : new env.WebSocket(env.at(path), protocols);
+  const w = watch(socket);
+  w.note(`made: state ${socket.readyState}, binaryType ${socket.binaryType}, protocol "${socket.protocol}", extensions "${socket.extensions}", url ${socket.url}`);
+  if (await w.opened()) await use?.(socket, w);
+  return w.done();
+}
+
+const SIZES = [0, 1, 125, 126, 65535, 65536, 1024 * 1024];
+
+/** A turn of the page's loop: every listener of an event that has come has been called by then. */
+const turn = () => new Promise((r) => setTimeout(r, 0));
+
+// The parts of a trace, for the scenarios below that say what a browser's own WebSocket gives (`inNode`).
+const made = (path) => ({ note: `made: state 0, binaryType blob, protocol "", extensions "", url ws://localhost:PORT${path}` });
+const opened = { event: "open", class: "Event", state: 1, on: "the socket", protocol: "", extensions: "" };
+const failed = { event: "error", class: "Event", state: 3, on: "the socket" };
+const closed = (code, reason, wasClean) => ({ event: "close", class: "CloseEvent", state: 3, on: "the socket", code, reason, wasClean });
+const message = (data) => ({ event: "message", class: "MessageEvent", state: 1, on: "the socket", origin: "ws://localhost:PORT", data });
+
+/**
+ * The scenarios. `run(env)` gives a trace; `env` is { WebSocket, at(path),
+ * nowhere } where `at` makes an address of the server and `nowhere` is an
+ * address on which nothing listens. `expect` says how the preview's
+ * WebSocket stands to the browser's own:
+ *   "same"     the traces must be equal;
+ *   "fault"    they are known to differ, and it is a fault (`why`): the test is marked as failing;
+ *   "differs"  they differ on purpose or cannot be made equal (`why`): each trace is held as it is.
+ *              `preview` is what the preview's WebSocket gives.
+ * `racy` scenarios depend on which of two things happens first: the tests make each order
+ * happen, and the check in a browser takes what comes, which must be the browser's own
+ * trace or the one other that is known (`orElse`).
+ *
+ * Node's own WebSocket is the measure in the tests, and Chrome's in the
+ * check in a browser. Where Node's does not do as a browser's, the scenario
+ * says so (`inNode.why`) and gives what a browser's own gives
+ * (`inNode.own`, with PORT for the server's port): the tests compare with
+ * that, and the check in a browser holds it against Chrome at every run.
+ */
+export const scenarios = [
+  {
+    name: "text of every length form comes back as it was sent",
+    expect: "same",
+    run: (env) =>
+      session(env, "/echo", async (socket, w) => {
+        for (const n of SIZES) socket.send(text(n));
+        socket.send("h\u00e9llo \u2603 \ud83d\ude00");
+        await w.messages(SIZES.length + 1);
+        socket.close(1000);
+      }),
+  },
+  {
+    name: "bytes of every length form come back as they were sent, as ArrayBuffers",
+    expect: "same",
+    run: (env) =>
+      session(env, "/echo", async (socket, w) => {
+        socket.binaryType = "arraybuffer";
+        for (const n of SIZES) socket.send(pattern(n));
+        await w.messages(SIZES.length);
+        socket.close(1000);
+      }),
+  },
+  {
+    name: "bytes come as Blobs unless the page says otherwise, and the page may change its mind between messages",
+    expect: "same",
+    run: (env) =>
+      session(env, "/echo", async (socket, w) => {
+        for (const n of [0, 5, 70000]) socket.send(pattern(n));
+        await w.messages(3);
+        socket.binaryType = "arraybuffer";
+        socket.send(pattern(7));
+        await w.messages(4);
+        socket.binaryType = "blob";
+        socket.send(pattern(9));
+        await w.messages(5);
+        w.note(`binaryType ${socket.binaryType}`);
+        socket.close(1000);
+      }),
+  },
+  {
+    name: "every kind of data a page can send arrives, in the order sent, and the page keeps its own",
+    expect: "same",
+    run: (env) =>
+      session(env, "/echo", async (socket, w) => {
+        socket.binaryType = "arraybuffer";
+        const bytes = pattern(64);
+        const floats = new Float64Array([1.5, -2, Math.PI]);
+        const sent = [
+          new Blob(["a blob, ", bytes.subarray(0, 4)]),
+          "text",
+          bytes.buffer,
+          bytes.subarray(10, 20),
+          new DataView(bytes.buffer, 3, 5),
+          floats,
+          new Uint16Array(bytes.buffer, 2, 4),
+          new Blob([]),
+          "",
+          new Blob(["last blob"]),
+          "last",
+        ];
+        for (const data of sent) socket.send(data);
+        await w.messages(sent.length);
+        w.note(`the page still has: ${bytes.byteLength} bytes #${mark(bytes).split("#")[1]}, ${floats.length} floats, first ${floats[0]}`);
+        socket.close(1000);
+      }),
+  },
+  {
+    name: "values that are neither text nor bytes are sent as their text",
+    expect: "same",
+    run: (env) =>
+      session(env, "/echo", async (socket, w) => {
+        const values = [42, null, true, { toString: () => "an object" }, [1, 2], 1.5];
+        for (const v of values) socket.send(v);
+        await w.messages(values.length);
+        socket.close(1000);
+      }),
+  },
+  {
+    name: "a message the server sends in pieces is one message, and a ping between the pieces is not seen",
+    expect: "same",
+    run: (env) =>
+      session(env, "/fragments", async (socket, w) => {
+        socket.binaryType = "arraybuffer";
+        await w.messages(2);
+        socket.close(1000);
+      }),
+  },
+  {
+    name: "the server's ping is answered, and the page sees nothing of it",
+    expect: "same",
+    run: (env) =>
+      session(env, "/ping", async (socket, w) => {
+        await w.messages(1);
+        socket.close(1000);
+      }),
+  },
+  {
+    name: "the subprotocol the server chose is the socket's",
+    expect: "same",
+    run: (env) =>
+      session(
+        env,
+        "/protocol?pick=v2.chat",
+        async (socket, w) => {
+          await w.messages(1);
+          w.note(`protocol "${socket.protocol}"`);
+          socket.close(1000);
+        },
+        ["chat", "v2.chat"],
+      ),
+  },
+  {
+    name: "a subprotocol given as one string is offered",
+    expect: "same",
+    run: (env) =>
+      session(
+        env,
+        "/protocol?pick=chat",
+        async (socket, w) => {
+          await w.messages(1);
+          socket.close(1000);
+        },
+        "chat",
+      ),
+  },
+  {
+    name: "a server that chooses none of the subprotocols offered is not connected to",
+    expect: "fault",
+    why: "the editor's WebSocket client takes an answer with no subprotocol, and the page is told the socket is open with protocol \"\"; a browser fails the connection (the standard's handshake, and Chrome)",
+    run: (env) =>
+      session(
+        env,
+        "/protocol",
+        async (socket, w) => {
+          await w.messages(1);
+          socket.close(1000);
+        },
+        ["chat", "v2.chat"],
+      ),
+  },
+  {
+    name: "a server that chooses a subprotocol that was not offered is not connected to",
+    expect: "same",
+    run: (env) => session(env, "/protocol?pick=other", null, ["chat"]),
+  },
+  {
+    name: "a server that chooses a subprotocol when none was offered is not connected to",
+    expect: "same",
+    run: (env) => session(env, "/protocol?pick=other"),
+  },
+  {
+    name: "the server's goodbye is told with its code and reason",
+    expect: "same",
+    run: (env) => session(env, "/close?code=4001&reason=bye%20%E2%98%83"),
+  },
+  {
+    name: "the server's goodbye with the usual code is told",
+    expect: "same",
+    run: (env) => session(env, "/close?code=1000"),
+  },
+  {
+    name: "the server's goodbye with no code is told as 1005",
+    expect: "same",
+    run: (env) => session(env, "/close"),
+  },
+  {
+    name: "a connection the server ends with no goodbye is told as a close with 1006, and no error",
+    expect: "fault",
+    why: "the preview's WebSocket tells an error before every close that is not clean; a browser tells an error only when the connection failed, and one that just ended is not a failure",
+    inNode: { why: "Node's own WebSocket tells an error here too", own: [made("/drop"), opened, closed(1006, "", false)] },
+    run: (env) => session(env, "/drop"),
+  },
+  {
+    name: "a connection the server ends at a message, with no goodbye, is told as a close with 1006, and no error",
+    expect: "fault",
+    why: "as a connection the server ends with no goodbye: an error is told that a browser does not tell",
+    inNode: { why: "Node's own WebSocket tells an error here too", own: [made("/drop?after=message"), opened, closed(1006, "", false)] },
+    run: (env) => session(env, "/drop?after=message", (socket) => socket.send("now")),
+  },
+  {
+    name: "a connection the server resets is told as a close with 1006, and no error",
+    expect: "fault",
+    why: "as a connection the server ends with no goodbye: an error is told that a browser does not tell",
+    inNode: { why: "Node's own WebSocket tells an error here too", own: [made("/drop?how=reset"), opened, closed(1006, "", false)] },
+    run: (env) => session(env, "/drop?how=reset"),
+  },
+  {
+    name: "the server's goodbye is told with whatever code it gives, if a server may send it",
+    expect: "same",
+    run: async (env) => {
+      const out = [];
+      for (const code of [1001, 1002, 1003, 1007, 1008, 1009, 1010, 1011, 1012, 1013, 1014, 3000, 4999]) {
+        const trace = await session(env, `/close?code=${code}`);
+        out.push(trace.filter((t) => t.event).map((t) => (t.event === "close" ? `close ${t.code} ${t.wasClean}` : t.event)).join(", "));
+      }
+      return out;
+    },
+  },
+  {
+    name: "a goodbye from the server with a code that is never sent is told as an error and 1006",
+    expect: "fault",
+    why: "as a frame that breaks the protocol: the editor tells 1002 and its own words",
+    run: async (env) => {
+      const out = [];
+      for (const code of [999, 1004, 1005, 1006, 1015, 1016, 2000, 2999, 5000]) {
+        const trace = await session(env, `/close?code=${code}`);
+        out.push(`${code}: ` + trace.filter((t) => t.event).map((t) => (t.event === "close" ? `close ${t.code} "${t.reason}" ${t.wasClean}` : t.event)).join(", "));
+      }
+      return out;
+    },
+  },
+  {
+    name: "a server that answers 404 is told as an error and 1006",
+    expect: "same",
+    run: (env) => session(env, "/404"),
+  },
+  {
+    name: "a server that answers the handshake wrongly is told as an error and 1006",
+    expect: "same",
+    run: (env) => session(env, "/bad-accept"),
+  },
+  {
+    name: "a port on which nothing listens is told as an error and 1006",
+    expect: "same",
+    run: async (env) => {
+      const socket = new env.WebSocket(env.nowhere);
+      const w = watch(socket);
+      w.note(`made: state ${socket.readyState}`);
+      return w.done();
+    },
+  },
+  {
+    name: "send() while connecting throws, and close() then gives up the connection",
+    expect: "same",
+    racy: true,
+    inNode: {
+      why: "Node's own WebSocket tells the error and the close inside close(), before it returns",
+      own: [{ note: "send: DOMException: InvalidStateError, state 0" }, { note: "close: ok, state 2" }, { note: "send after close: ok, close again: ok" }, failed, closed(1006, "", false)],
+    },
+    run: async (env) => {
+      const socket = new env.WebSocket(env.at("/hang"));
+      const w = watch(socket);
+      w.note(`send: ${tried(() => socket.send("early"))}, state ${socket.readyState}`);
+      w.note(`close: ${tried(() => socket.close())}, state ${socket.readyState}`);
+      w.note(`send after close: ${tried(() => socket.send("late"))}, close again: ${tried(() => socket.close())}`);
+      return w.done();
+    },
+  },
+  {
+    name: "close() while connecting to a server that would have answered is an error and 1006",
+    expect: "fault",
+    racy: true,
+    why: "the editor waits for the connection and then says a proper goodbye, so the page is told of a clean close with 1000 and no error; a browser fails the connection",
+    inNode: { why: "Node's own WebSocket tells the error and the close inside close(), before it returns", own: [{ note: "after close(): state 2" }, failed, closed(1006, "", false)] },
+    orElse: [{ note: "after close(): state 2" }, closed(1000, "", true)],
+    run: async (env) => {
+      const socket = new env.WebSocket(env.at("/echo"));
+      const w = watch(socket);
+      socket.close();
+      w.note(`after close(): state ${socket.readyState}`);
+      return w.done();
+    },
+  },
+  {
+    name: "close() with no code is answered by the server in kind, and told as 1005",
+    expect: "fault",
+    why: "the preview's WebSocket says 1000 to the server where the page gave no code, so the page is told 1000; a browser sends a goodbye with no code and tells 1005",
+    run: (env) =>
+      session(env, "/echo", (socket, w) => {
+        socket.close();
+        w.note(`after close(): state ${socket.readyState}`);
+      }),
+  },
+  {
+    name: "close() with a reason and no code",
+    expect: "differs",
+    why: "the standard does not say what is sent; Chrome refuses it (InvalidAccessError, as for the code 0); the preview's WebSocket sends 1000 and the reason, as Node's own does",
+    inNode: { why: "Node's own WebSocket sends 1000 and the reason", own: [made("/echo"), opened, { note: 'close(undefined, "why"): DOMException: InvalidAccessError' }, closed(1000, "", true)] },
+    preview: [made("/echo"), opened, { note: 'close(undefined, "why"): ok' }, closed(1000, "why", true)],
+    run: (env) =>
+      session(env, "/echo", (socket, w) => {
+        w.note(`close(undefined, "why"): ${tried(() => socket.close(undefined, "why"))}`);
+        socket.close(1000);
+      }),
+  },
+  {
+    name: "close(1000) is answered and told as clean",
+    expect: "same",
+    run: (env) =>
+      session(env, "/echo", (socket, w) => {
+        socket.close(1000);
+        w.note(`after close(1000): state ${socket.readyState}`);
+      }),
+  },
+  {
+    name: "close() with a code and a reason of the page's own reaches the server and comes back",
+    expect: "same",
+    run: (env) => session(env, "/echo", (socket) => socket.close(3001, "done \u2603")),
+  },
+  {
+    name: "the longest reason a page may give (123 bytes) reaches the server whole",
+    expect: "same",
+    run: (env) => session(env, "/echo", (socket) => socket.close(4999, "\u00e9".repeat(61) + "x")),
+  },
+  {
+    name: "a reason with half a surrogate pair is sent as the replacement character",
+    expect: "same",
+    run: (env) => session(env, "/echo", (socket) => socket.close(3000, "a\ud83db")),
+  },
+  {
+    name: "close() takes only 1000 and 3000 to 4999, and a reason of at most 123 bytes",
+    expect: "same",
+    run: (env) =>
+      session(env, "/echo", (socket, w) => {
+        for (const code of [0, 999, 1001, 1005, 1006, 1015, 2999, 5000, 65536, -1, NaN, null]) w.note(`close(${code}): ${tried(() => socket.close(code))}`);
+        w.note(`a reason of 124 bytes: ${tried(() => socket.close(1000, "x".repeat(124)))}`);
+        w.note(`a reason of 62 letters of two bytes: ${tried(() => socket.close(1000, "\u00e9".repeat(62)))}`);
+        w.note(`a bad code and a long reason: ${tried(() => socket.close(1001, "x".repeat(124)))}`);
+        w.note(`still open: state ${socket.readyState}`);
+        w.note(`close(1000, undefined): ${tried(() => socket.close(1000, undefined))}`);
+      }),
+  },
+  {
+    name: "close() takes a code as any number is taken: text and fractions are made whole numbers first",
+    expect: "fault",
+    why: 'the preview\'s WebSocket refuses a code that is not already a whole number ("3000", 3000.4) with InvalidAccessError; a browser converts it first',
+    run: (env) =>
+      session(env, "/echo", (socket, w) => {
+        w.note(`close(3000.4): ${tried(() => socket.close(3000.4))}`);
+        w.note(`close("3001"): ${tried(() => socket.close("3001"))}`);
+        // Whatever was refused, the scenario ends.
+        socket.close(1000);
+      }),
+  },
+  {
+    name: "close() twice, and after the socket has closed, does nothing more",
+    expect: "same",
+    run: async (env) => {
+      const socket = new env.WebSocket(env.at("/echo"));
+      const w = watch(socket);
+      await w.opened();
+      socket.close(3000, "first");
+      w.note(`again: ${tried(() => socket.close(3001, "second"))}, state ${socket.readyState}`);
+      await w.closed();
+      w.note(`after it closed: ${tried(() => socket.close(3002))}, bad code: ${tried(() => socket.close(5))}, send: ${tried(() => socket.send("x"))}, state ${socket.readyState}`);
+      return w.done();
+    },
+  },
+  {
+    name: "what is sent after close() is not sent, and does not throw",
+    expect: "same",
+    run: (env) =>
+      session(env, "/tally", (socket, w) => {
+        socket.close(1000);
+        w.note(`send: ${tried(() => socket.send("too late"))}, state ${socket.readyState}`);
+      }),
+  },
+  {
+    name: "text sent just before close() reaches the server",
+    expect: "fault",
+    why: "the preview's WebSocket hands a message over a moment after send() returns, and only if the socket is still open then: the message is dropped",
+    run: (env) =>
+      session(env, "/tally", (socket) => {
+        socket.send("last words");
+        socket.close(1000);
+      }),
+  },
+  {
+    name: "bytes sent just before close() reach the server",
+    expect: "fault",
+    why: "as text sent just before close()",
+    run: (env) =>
+      session(env, "/tally", (socket) => {
+        socket.send(pattern(10));
+        socket.close(1000);
+      }),
+  },
+  {
+    name: "a Blob sent just before close() reaches the server",
+    expect: "fault",
+    why: "as text sent just before close(); a Blob is read first, which takes longer still",
+    inNode: { why: "Node's own WebSocket drops the Blob too", own: [made("/tally"), opened, closed(4001, "binary:4", true)] },
+    run: (env) =>
+      session(env, "/tally", (socket) => {
+        socket.send(new Blob(["blob"]));
+        socket.close(1000);
+      }),
+  },
+  {
+    name: "several messages sent just before close() all reach the server, in order",
+    expect: "fault",
+    why: "as text sent just before close(): every one of them is dropped",
+    run: (env) =>
+      session(env, "/tally", (socket) => {
+        socket.send("one");
+        socket.send(pattern(3));
+        socket.send("three");
+        socket.close(1000);
+      }),
+  },
+  {
+    name: "what was sent a moment before close() has reached the server",
+    expect: "same",
+    run: (env) =>
+      session(env, "/tally", async (socket) => {
+        socket.send("one");
+        socket.send(pattern(3));
+        // A turn of the page's loop between the last send and the goodbye.
+        await turn();
+        socket.close(1000);
+      }),
+  },
+  {
+    name: "a message sent in the open handler reaches the server",
+    expect: "same",
+    run: async (env) => {
+      const socket = new env.WebSocket(env.at("/echo"));
+      const w = watch(socket);
+      socket.onopen = () => socket.send("hello at once");
+      await w.messages(1);
+      socket.close(1000);
+      return w.done();
+    },
+  },
+  {
+    name: "many messages from the server at once arrive in order, and its goodbye after them",
+    expect: "same",
+    run: (env) => {
+      const socket = new env.WebSocket(env.at("/burst?n=300"));
+      socket.binaryType = "arraybuffer";
+      return watch(socket).done();
+    },
+  },
+  {
+    name: "many messages from the page at once arrive in order",
+    expect: "same",
+    run: (env) =>
+      session(env, "/echo", async (socket, w) => {
+        socket.binaryType = "arraybuffer";
+        for (let i = 0; i < 300; i++) socket.send(i % 5 === 4 ? new Uint8Array([i & 0xff, i >>> 8]) : i % 7 === 6 ? new Blob([`b${i}`]) : `m${i}`);
+        await w.messages(300);
+        socket.close(1000);
+      }),
+  },
+  {
+    name: "messages that arrive after close() are not given to the page",
+    expect: "same",
+    run: async (env) => {
+      const socket = new env.WebSocket(env.at("/burst?n=50&then=stay"));
+      const w = watch(socket);
+      socket.addEventListener("message", () => socket.close(1000), { once: true });
+      return w.done();
+    },
+  },
+  {
+    name: "a frame from the server that breaks the protocol is told as an error and 1006",
+    expect: "fault",
+    why: 'the editor tells the page the code it sent the server (1002) and its own words for the fault ("reserved bits set") as the reason; a browser tells 1006 and no reason',
+    run: (env) => session(env, "/bad?frame=reserved"),
+  },
+  {
+    name: "a frame of an unknown kind from the server is told as an error and 1006",
+    expect: "fault",
+    why: "as a frame that breaks the protocol: 1002 and the editor's words",
+    run: (env) => session(env, "/bad?frame=opcode"),
+  },
+  {
+    name: "a masked frame from the server is told as an error and 1006",
+    expect: "fault",
+    why: "as a frame that breaks the protocol: 1002 and the editor's words",
+    run: (env) => session(env, "/bad?frame=masked"),
+  },
+  {
+    name: "text from the server that is not UTF-8 is told as an error and 1006",
+    expect: "fault",
+    why: 'as a frame that breaks the protocol: 1007 and the editor\'s words ("text message is not UTF-8")',
+    run: (env) => session(env, "/bad?frame=utf8"),
+  },
+  {
+    name: "a message from the server of more than 16 MiB arrives",
+    expect: "differs",
+    why: "the editor takes no message over MAX_SOCKET_MESSAGE (16 MiB): the page is told an error and a close with 1009",
+    preview: [made("/big?bytes=16777217"), opened, failed, closed(1009, "message too big", false)],
+    run: (env) =>
+      session(env, `/big?bytes=${16 * 1024 * 1024 + 1}`, async (socket, w) => {
+        socket.binaryType = "arraybuffer";
+        await w.messages(1);
+        socket.close(1000);
+      }),
+  },
+  {
+    name: "a message from the server of exactly 16 MiB arrives",
+    expect: "same",
+    run: (env) =>
+      session(env, `/big?bytes=${16 * 1024 * 1024}`, async (socket, w) => {
+        socket.binaryType = "arraybuffer";
+        await w.messages(1);
+        socket.close(1000);
+      }),
+  },
+  {
+    name: "a message from the page of more than 16 MiB reaches the server",
+    expect: "differs",
+    why: "the editor takes no message over MAX_SOCKET_MESSAGE (16 MiB) from a page and ends the socket: the page is told an error and a close with 1006",
+    preview: [made("/tally"), opened, failed, closed(1006, "", false)],
+    run: (env) =>
+      session(env, "/tally", async (socket) => {
+        socket.send(new Uint8Array(16 * 1024 * 1024 + 1));
+        await turn();
+        socket.close(1000);
+      }),
+  },
+  {
+    name: "bufferedAmount counts what send() was given and is not yet on its way",
+    expect: "differs",
+    why: "the preview's WebSocket always says 0: it hands every message to the editor and cannot tell how much of it is still waiting",
+    preview: [made("/echo"), opened, { note: "before: 0" }, { note: "at once after sending 1 MiB: 0" }, message("text of 1048576 #31289fd"), closed(1000, "", true)],
+    run: (env) =>
+      session(env, "/echo", async (socket, w) => {
+        w.note(`before: ${socket.bufferedAmount}`);
+        socket.send(text(1024 * 1024));
+        w.note(`at once after sending 1 MiB: ${socket.bufferedAmount > 0 ? "more than 0" : socket.bufferedAmount}`);
+        await w.messages(1);
+        socket.close(1000);
+      }),
+  },
+  {
+    name: "a handler set by name and listeners are called in the order they were added",
+    expect: "same",
+    run: (env) =>
+      session(env, "/echo", async (socket, w) => {
+        const order = [];
+        socket.addEventListener("message", () => order.push("first listener"));
+        socket.onmessage = function (e) {
+          order.push(`onmessage with this ${this === socket ? "the socket" : "something else"} and ${e.constructor.name}`);
+        };
+        socket.addEventListener("message", () => order.push("second listener"));
+        socket.send("x");
+        await w.messages(1);
+        await turn();
+        w.note(order.join(", "));
+        const fn = socket.onmessage;
+        socket.onmessage = null;
+        w.note(`set to null: ${socket.onmessage}; it was a ${typeof fn}`);
+        socket.onmessage = "not a function";
+        w.note(`set to text: ${socket.onmessage}`);
+        order.length = 0;
+        socket.send("y");
+        await w.messages(2);
+        await turn();
+        w.note(order.join(", "));
+        socket.close(1000);
+      }),
+  },
+  {
+    name: "a handler set by name keeps its place among the listeners when it is replaced",
+    expect: "fault",
+    why: "the preview's WebSocket takes the old handler off and adds the new one at the end, so it is called after listeners that were added after it",
+    inNode: { why: "Node's own WebSocket moves the handler to the end too", own: [made("/echo"), opened, message("x"), { note: "second handler, listener" }, closed(1000, "", true)] },
+    run: (env) =>
+      session(env, "/echo", async (socket, w) => {
+        const order = [];
+        socket.onmessage = () => order.push("first handler");
+        socket.addEventListener("message", () => order.push("listener"));
+        socket.onmessage = () => order.push("second handler");
+        socket.send("x");
+        await w.messages(1);
+        await turn();
+        w.note(order.join(", "));
+        socket.close(1000);
+      }),
+  },
+  {
+    name: "one function may be both the handler set by name and a listener, and is then called twice",
+    expect: "fault",
+    why: "the preview's WebSocket adds the handler as a listener of its own, and a listener is added only once: the function is called once, and taking the handler off (onmessage = null) takes the listener off too",
+    inNode: { why: "Node's own WebSocket adds the handler as a listener too", own: [made("/echo"), opened, message("x"), { note: "called 2 times" }, message("y"), { note: "then, with the handler taken off, 1 times" }, closed(1000, "", true)] },
+    run: (env) =>
+      session(env, "/echo", async (socket, w) => {
+        let calls = 0;
+        const both = () => calls++;
+        socket.addEventListener("message", both);
+        socket.onmessage = both;
+        socket.send("x");
+        await w.messages(1);
+        await turn();
+        w.note(`called ${calls} times`);
+        socket.onmessage = null;
+        calls = 0;
+        socket.send("y");
+        await w.messages(2);
+        await turn();
+        w.note(`then, with the handler taken off, ${calls} times`);
+        socket.close(1000);
+      }),
+  },
+  {
+    name: "listeners can be taken off, added for once, and the page may send events of its own",
+    expect: "same",
+    run: (env) =>
+      session(env, "/echo", async (socket, w) => {
+        const order = [];
+        const off = () => order.push("taken off");
+        socket.addEventListener("message", off);
+        socket.removeEventListener("message", off);
+        socket.addEventListener("message", () => order.push("once"), { once: true });
+        socket.addEventListener("message", { handleEvent: () => order.push("an object") });
+        socket.send("x");
+        socket.send("y");
+        await w.messages(2);
+        await turn();
+        w.note(order.join(", "));
+        socket.addEventListener("mine", (e) => w.note(`the page's own event: ${e.type}, state ${socket.readyState}`));
+        w.note(`dispatchEvent: ${socket.dispatchEvent(new Event("mine"))}`);
+        socket.close(1000);
+      }),
+  },
+  {
+    name: "the events are of the classes and with the fields a page expects",
+    expect: "same",
+    run: async (env) => {
+      const socket = new env.WebSocket(env.at("/close?code=4000&reason=fields"));
+      const w = watch(socket);
+      const fields = (e) => `${e.type}: ${Object.prototype.toString.call(e)}, bubbles ${e.bubbles}, cancelable ${e.cancelable}, phase ${e.eventPhase}, prevented ${e.defaultPrevented}`;
+      socket.addEventListener("open", (e) => w.note(fields(e)));
+      socket.addEventListener("close", (e) => w.note(`${fields(e)}, a CloseEvent ${e instanceof CloseEvent}, an Event ${e instanceof Event}`));
+      await w.closed();
+      const echo = new env.WebSocket(env.at("/echo"));
+      const w2 = watch(echo);
+      echo.addEventListener("message", (e) => w2.note(`${fields(e)}, a MessageEvent ${e instanceof MessageEvent}, lastEventId "${e.lastEventId}", source ${e.source}, ports ${e.ports.length}`));
+      await w2.opened();
+      echo.send("x");
+      await w2.messages(1);
+      echo.close(1000);
+      const failed = new env.WebSocket(env.at("/404"));
+      const w3 = watch(failed);
+      failed.addEventListener("error", (e) => w3.note(`${fields(e)}, an Event ${e instanceof Event}`));
+      return [...(await w.done()), ...(await w2.done()), ...(await w3.done())];
+    },
+  },
+  {
+    name: "what waits on a promise goes on between one listener and the next",
+    expect: "differs",
+    why: "a browser calls each listener of its own events from outside any script, so what a listener left waiting on a promise runs before the next listener; the preview's WebSocket sends its events from a script, so it runs after the last listener. Nothing a script does can change that",
+    inNode: { why: "Node's own WebSocket sends its events from a script too", own: ["first listener", "what the first listener left waiting", "second listener"] },
+    preview: ["first listener", "second listener", "what the first listener left waiting"],
+    run: async (env) => {
+      const socket = new env.WebSocket(env.at("/close?code=1000"));
+      const order = [];
+      socket.addEventListener("open", () => {
+        order.push("first listener");
+        void Promise.resolve().then(() => order.push("what the first listener left waiting"));
+      });
+      socket.addEventListener("open", () => order.push("second listener"));
+      await watch(socket).done();
+      return order;
+    },
+  },
+  {
+    name: "the events are the browser's own (isTrusted)",
+    expect: "differs",
+    why: "an event a script makes is never trusted: isTrusted is false on every event of the preview's WebSocket, and nothing a script does can make it true",
+    inNode: { why: "Node's own WebSocket makes its events in a script too", own: ["open: isTrusted true", "close: isTrusted true"] },
+    preview: ["open: isTrusted false", "close: isTrusted false"],
+    run: async (env) => {
+      const socket = new env.WebSocket(env.at("/close?code=1000"));
+      const seen = [];
+      for (const type of ["open", "close"]) socket.addEventListener(type, (e) => seen.push(`${type}: isTrusted ${e.isTrusted}`));
+      await watch(socket).done();
+      return seen;
+    },
+  },
+  {
+    name: "ten sockets at once each have their own messages",
+    expect: "same",
+    run: async (env) => {
+      const all = await Promise.all(
+        Array.from({ length: 10 }, (_, i) =>
+          session(env, "/echo", async (socket, w) => {
+            for (let k = 0; k < 5; k++) socket.send(`socket ${i} message ${k}`);
+            await w.messages(5);
+            socket.close(3000 + i);
+          }),
+        ),
+      );
+      return all;
+    },
+  },
+  {
+    name: "a class that extends WebSocket is a WebSocket with its own methods",
+    expect: "same",
+    run: async (env) => {
+      class Chat extends env.WebSocket {
+        constructor(url) {
+          super(url, ["chat"]);
+          this.greeting = "hello";
+        }
+        greet() {
+          this.send(this.greeting);
+        }
+      }
+      const socket = new Chat(env.at("/protocol?pick=chat"));
+      const w = watch(socket);
+      w.note(`a Chat ${socket instanceof Chat}, a WebSocket ${socket instanceof env.WebSocket}, an EventTarget ${socket instanceof EventTarget}, constructor ${socket.constructor === Chat ? "Chat" : "something else"}`);
+      await w.opened();
+      socket.greet();
+      await w.messages(2);
+      socket.close(1000);
+      return w.done();
+    },
+  },
+  {
+    name: "the constants are on the class and on every socket, and cannot be changed",
+    expect: "same",
+    run: async (env) => {
+      const WS = env.WebSocket;
+      const socket = new WS(env.at("/close?code=1000"));
+      const out = [`class: ${WS.CONNECTING} ${WS.OPEN} ${WS.CLOSING} ${WS.CLOSED}`, `socket: ${socket.CONNECTING} ${socket.OPEN} ${socket.CLOSING} ${socket.CLOSED}`, `prototype: ${WS.prototype.CONNECTING} ${WS.prototype.OPEN} ${WS.prototype.CLOSING} ${WS.prototype.CLOSED}`];
+      try {
+        socket.OPEN = 7;
+      } catch {
+        // strict code throws, and the value stays
+      }
+      out.push(`after socket.OPEN = 7: ${socket.OPEN}`);
+      out.push(`after socket.readyState = 9: ${tried(() => (socket.readyState = 9))}, ${socket.readyState}`);
+      out.push(`after socket.url = "x": ${tried(() => (socket.url = "x"))}, ${socket.url === env.at("/close?code=1000") ? "as it was" : socket.url}`);
+      await watch(socket).done();
+      return out;
+    },
+  },
+  {
+    name: "the constants on the class cannot be changed",
+    expect: "fault",
+    why: "the preview's WebSocket has them as ordinary properties of its class: a page (by mistake) can change WebSocket.OPEN for every script of the page",
+    run: async (env) => {
+      const WS = env.WebSocket;
+      const before = WS.OPEN;
+      const did = tried(() => {
+        "use strict";
+        WS.OPEN = 7;
+      });
+      const after = WS.OPEN;
+      // Put back whatever happened, so that the scenarios after this one are not disturbed.
+      try {
+        WS.OPEN = before;
+      } catch {
+        // it could not be changed: nothing to put back
+      }
+      return [`WebSocket.OPEN = 7: ${did}, then ${after}`];
+    },
+  },
+  {
+    name: "binaryType takes only blob and arraybuffer",
+    expect: "fault",
+    why: 'the preview\'s WebSocket keeps whatever a page puts there ("nodebuffer", "text", 5), and then gives bytes as Blobs; a browser ignores a value it does not know and keeps the old one',
+    inNode: { why: "Node's own WebSocket goes back to blob", own: [made("/echo"), opened, { note: "after arraybuffer, then nodebuffer: arraybuffer" }, message("ArrayBuffer of 3 bytes #ee64869a"), closed(1000, "", true)] },
+    run: (env) =>
+      session(env, "/echo", async (socket, w) => {
+        socket.binaryType = "arraybuffer";
+        socket.binaryType = "nodebuffer";
+        w.note(`after arraybuffer, then nodebuffer: ${socket.binaryType}`);
+        socket.send(pattern(3));
+        await w.messages(1);
+        socket.close(1000);
+      }),
+  },
+  {
+    name: "an address with a fragment is refused",
+    expect: "fault",
+    why: "the preview's WebSocket drops the fragment and connects; a browser throws a SyntaxError (the WebSockets standard, and Chrome)",
+    run: async (env) => {
+      let socket;
+      const out = [`new WebSocket(".../echo#part"): ${tried(() => (socket = new env.WebSocket(env.at("/echo#part"))))}`];
+      if (socket) {
+        const w = watch(socket);
+        if (await w.opened()) socket.close(1000);
+        await w.closed();
+      }
+      return out;
+    },
+  },
+  {
+    name: "subprotocols that are not valid are refused when the socket is made",
+    expect: "same",
+    run: async (env) => {
+      const make = (protocols) => tried(() => new env.WebSocket(env.at("/echo"), protocols).close());
+      return [
+        `twice the same: ${make(["a", "a"])}`,
+        `a space: ${make(["a b"])}`,
+        `a comma: ${make("a,b")}`,
+        `empty: ${make([""])}`,
+        `empty text: ${make("")}`,
+        `not ASCII: ${make(["caf\u00e9"])}`,
+        `a control character: ${make(["a\u0001"])}`,
+        `a separator: ${make(["a/b"])}`,
+      ];
+    },
+  },
+  {
+    name: "subprotocols are taken as text is taken: a number, null, and anything that can be gone through",
+    expect: "fault",
+    why: "the preview's WebSocket throws a TypeError for a value that is neither text nor a list (5, null, an object); a browser takes it as its text, which for an object is no valid subprotocol (SyntaxError)",
+    inNode: { why: "Node's own WebSocket takes an object for options of its own", own: ["a number: offered:5", "null: offered:null", "an object: DOMException: SyntaxError", "a set: offered:a, b", "numbers in a list: offered:1, 2"] },
+    run: async (env) => {
+      const out = [];
+      for (const [name, protocols, first] of [["a number", 5, "5"], ["null", null, "null"], ["an object", {}, ""], ["a set", new Set(["a", "b"]), "a"], ["numbers in a list", [1, 2], "1"]]) {
+        let socket;
+        const did = tried(() => (socket = new env.WebSocket(env.at(`/protocol?pick=${first}`), protocols)));
+        if (!socket) {
+          out.push(`${name}: ${did}`);
+          continue;
+        }
+        const w = watch(socket);
+        await w.messages(1);
+        socket.close(1000);
+        out.push(`${name}: ${(await w.done()).find((t) => t.event === "message")?.data}`);
+      }
+      return out;
+    },
+  },
+  {
+    name: "a WebSocket cannot be made without an address, or without new",
+    expect: "fault",
+    why: 'the preview\'s WebSocket takes no address for the address "undefined" (of the page\'s own folder) and connects to it; a browser throws a TypeError',
+    run: async (env) => {
+      let socket;
+      const out = [`without new: ${tried(() => env.WebSocket(env.at("/echo")))}`, `without an address: ${tried(() => (socket = new env.WebSocket()))}`];
+      if (socket) {
+        const w = watch(socket);
+        if (await w.opened()) socket.close(1000);
+        await w.closed();
+      }
+      return out;
+    },
+  },
+  {
+    name: "a view of memory that is shared between threads is refused",
+    expect: "fault",
+    why: "the preview's WebSocket takes it, and then cannot hand it to the editor: nothing is sent and nothing is thrown; a browser throws a TypeError",
+    inNode: { why: "Node's own WebSocket sends it, as text", own: [made("/tally"), opened, { note: "send: TypeError: TypeError" }, closed(4000, "", true)] },
+    run: (env) =>
+      session(env, "/tally", async (socket, w) => {
+        const shared = typeof SharedArrayBuffer === "function" ? new SharedArrayBuffer(8) : new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true }).buffer;
+        w.note(`send: ${tried(() => socket.send(new Uint8Array(shared, 0, 4)))}`);
+        await turn();
+        socket.close(1000);
+      }),
+  },
+  {
+    name: "send() cannot be called with nothing",
+    expect: "fault",
+    why: 'the preview\'s WebSocket sends the text "undefined"; a browser throws a TypeError',
+    run: (env) =>
+      session(env, "/tally", async (socket, w) => {
+        w.note(`send(): ${tried(() => socket.send())}`);
+        await turn();
+        socket.close(1000);
+      }),
+  },
+];

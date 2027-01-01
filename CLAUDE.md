@@ -100,10 +100,21 @@ They were learnt in the editor this came from. Do not weaken one without the own
   needs Chrome (`CHROME=/path`), and the network for the Debian image the first time
   (kept in `.demo-cache/`).
 - `npm run demo`: the same page to try by hand, at the address it prints.
+- `npm run check:ws`: the WebSocket of a page in the preview beside Chrome's own, in headless
+  Chrome, with no machine and no network: one page loaded by itself and in the preview (the
+  package's own service worker, bridge page, script and `PreviewHost`), the same scenarios
+  run in both against one server on localhost, and what each page saw compared. It needs
+  Chrome (`CHROME=/path`).
+- **The page's WebSocket is proven by its suite** (`docs/ws-shim-proof.md`):
+  `test/preview-ws-shim.test.ts` and `test/preview-ws-end-to-end.test.ts` in `npm test`, and
+  `npm run check:ws`. A difference from the browser's own is either put right or listed
+  there as known. A known fault is a test marked as failing (`it.fails`, `expect: "fault"`):
+  when you put one right the suite fails until the mark comes off, and the list is changed
+  with it. Never take a mark off, or add one, to make the suite pass.
 - `npm run release` (`-- --dry` to try it): makes what the owner tags, and neither tags nor
   pushes. It refuses unless the tree is clean and is `main` as the remote has it, the
   version is new, the surface is approved by the owner and matches the code, nothing runs
-  at install, and typecheck, the tests and `npm run check` pass. Then it builds and makes
+  at install, and typecheck, the tests, `npm run check` and `npm run check:ws` pass. Then it builds and makes
   a commit on the local branch `release` (`main`'s tree plus `dist/`), and prints the two
   commands that publish it. **Those two commands are the owner's to run.**
 
