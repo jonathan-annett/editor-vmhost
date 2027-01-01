@@ -63,7 +63,9 @@ They were learnt in the editor this came from. Do not weaken one without the own
   has no fallback that crops: a crop would take in whatever of the editor lies over it.
 - **The proxy is a public proxy, so it stays narrow**: only its listed sources, only paths
   their patterns allow, GET and HEAD, no query but the block number, nothing of the
-  request passed on but `Range`. A stored file's `ETag` comes from its path.
+  request passed on but `Range`. A stored file's `ETag` comes from its path. On a site of
+  its own it tells only the pages its operator listed (`LINUX_PROXY_ORIGINS`) that they
+  may read its answers: never every page (`*`), and with no list, none elsewhere.
 - **The machine may write the clipboard and never read it.**
 - **Only the machine's own disk can make it run something at boot, never the folder.**
   Opening a folder from someone else must not run its code.
@@ -87,24 +89,68 @@ They were learnt in the editor this came from. Do not weaken one without the own
 - `npm run typecheck`, `npm test`, `npm run build` (to `dist/`, which is not committed on `main`).
 - `npm run surface`: writes the surface as the code has it into `SURFACE.json`, leaving
   the owner's approval as it was.
+- `npm run preview-files`: makes the preview origin's four files in `static/vm/` from the
+  modules in `src/preview/` (`scripts/preview-files.mjs`; what each is made from is in
+  `scripts/preview-files/`). **A file there is never changed by hand**: change the module,
+  run this, and commit both. `test/preview-files.test.ts` fails when the files are not what
+  the modules make, and everything asked of a module in `test/preview-parts.test.ts` and
+  in the proof of the page's WebSocket is asked of its file too. They are put together by
+  the Vite the lock file names: after an upgrade of it, run this again.
 - The kernel tests need Node 24.20 or later and are skipped below it.
 - `npm run check`: boots Linux in the demo page (`demo/`) in headless Chrome and uses it:
-  the folder, `vmhost`, the preview, suspend and resume, a stop and a second boot. The demo
+  the folder, `vmhost`, the preview and a WebSocket of a page in it, suspend and resume, a
+  stop and a second boot. The demo
   is served by a plain server that calls the package's handlers itself (no Cloudflare
-  Worker), has its own small interface (no panel of the package's), and sends a strict
-  content policy with exactly the additions of `src/page-needs.ts`. It fails if the
+  Worker), keeps the proxy on a site of its own (so every check proves the proxy across
+  origins), has its own small interface (no panel of the package's), and sends a strict
+  content policy with exactly the additions of `src/page-needs.ts`. **Its preview has a
+  service worker and a page of the demo's own** (`demo/preview/`), made from the parts in
+  `src/preview/`, and no file of `static/vm/` is served there: so every check proves the
+  preview for an editor that cannot use those files. The files themselves are proven in
+  Chrome by `npm run check:ws`. It fails if the
   browser refuses anything, so a change that needs more of the page is caught here. It
   needs Chrome (`CHROME=/path`), and the network for the Debian image the first time
   (kept in `.demo-cache/`).
 - `npm run demo`: the same page to try by hand, at the address it prints.
+- `npm run check:ws`: the WebSocket of a page in the preview beside Chrome's own, in headless
+  Chrome, with no machine and no network: one page loaded by itself and in the preview (the
+  package's own service worker, bridge page, script and `PreviewHost`), the same scenarios
+  run in both against one server on localhost, and what each page saw compared; then the
+  scenarios once more against that server by a name that is not the box's, where the
+  browser connects itself. It needs Chrome (`CHROME=/path`).
+- **The page's WebSocket is proven by its suite** (`docs/ws-shim-proof.md`):
+  `test/preview-ws-shim.test.ts` and `test/preview-ws-end-to-end.test.ts` in `npm test`, and
+  `npm run check:ws`. A difference from the browser's own is either put right or listed
+  there as known. A known fault is a test marked as failing (`it.fails`, `expect: "fault"`):
+  when you put one right the suite fails until the mark comes off, and the list is changed
+  with it. Never take a mark off, or add one, to make the suite pass.
 - `npm run release` (`-- --dry` to try it): makes what the owner tags, and neither tags nor
   pushes. It refuses unless the tree is clean and is `main` as the remote has it, the
   version is new, the surface is approved by the owner and matches the code, nothing runs
-  at install, and typecheck, the tests and `npm run check` pass. Then it builds and makes
+  at install, and typecheck, the tests, `npm run check` and `npm run check:ws` pass. Then it builds and makes
   a commit on the local branch `release` (`main`'s tree plus `dist/`), and prints the two
   commands that publish it. **Those two commands are the owner's to run.**
 
+## The relay
+
+`relay/` is a Wisp relay in Go (standard library only: keep it so, a relay with nothing to
+download is the point). It is not in the package's `files`, so no editor installs it, and
+it is not in the surface.
+
+- `cd relay && go test -race ./...` (needs Go; `npm test` does not run it).
+- **What it refuses is the point of it**: a page not listed, a host not listed exactly,
+  any port but 443, UDP, an address in place of a name, a listed name that resolves to a
+  private network; and a name that is not listed is never looked up. A change that widens
+  any of these takes the owner's word, like a change to what the proxy fetches.
+- **Its two lists are the operator's and are never here**: `relay/.gitignore` leaves
+  `allowed-origins.txt` and `allowed-hosts.txt` out. The example of the pages' list names
+  only `.example` sites, and a test holds that: which pages use a relay is someone's
+  deployment. The example of the hosts' list names public services a Linux for programming
+  needs (the owner's word, 31 December 2026: nothing about them is anyone's deployment);
+  never a host that is someone's own.
+
 ## Not here yet
 
-The preview as parts for an editor with its own service worker, the proxy as a service on another origin, and in the demo's check: WebSockets in the preview,
-pictures of the preview, and working with no network.
+The preview's parts among the package's imports (`exports` in `package.json`: the demo takes
+them from the source), and in the demo's check: pictures of the preview, and working with
+no network.

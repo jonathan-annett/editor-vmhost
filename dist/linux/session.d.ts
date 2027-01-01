@@ -68,6 +68,12 @@ export interface LinuxSessionOptions {
     onTerminals?(): void;
     /** A Wisp relay for the guest's TCP connections ("wss://host/"), or null for none. */
     relay?: string | null;
+    /**
+     * The site of the proxy for the Debian image and archive
+     * ("https://files.example"), where it is not the page's own: a service of
+     * its own, which lists this page's origin. Left out: the page's own site.
+     */
+    proxy?: string;
     /** The account the terminal runs as on Debian. */
     user: LinuxUser;
     /** Where this editor keeps a suspended machine. */
@@ -135,15 +141,32 @@ export interface LinuxSession {
     flush(): Promise<void>;
     /** Flushes, stops the kernel and removes the terminal. */
     stop(): Promise<void>;
-    /** The terminals, in tab order. The ones below this act on the active one. */
+    /**
+     * The terminals, in tab order. `active` is the one that was selected or typed into last: the ones below this
+     * act on it. `apart` is one that was taken out of the tabs (`undockTerminal`). `shown` is one that can be
+     * seen: every one that is apart, and of the others the one tab that is selected.
+     */
     terminals(): {
         id: number;
         title: string;
         active: boolean;
+        apart: boolean;
+        shown: boolean;
     }[];
     /** Opens another terminal with a shell of its own, and selects it. */
     addTerminal(): Promise<number>;
+    /** Makes a terminal the active one, with the keyboard. One of the tabs is shown in place of the tab that was. */
     selectTerminal(id: number): void;
+    /**
+     * Takes a terminal out of the tabs and puts it into `into`, an element of the editor's in this same page:
+     * a window of the editor's own making, say. There it stays shown whichever tab is selected, is fitted to
+     * that element whenever its size changes, and is the active one when it is typed into. Another of the tabs
+     * is shown in its place, if there is one. A terminal that is out already is moved. When Linux stops or is
+     * suspended it is removed like any other: after a resume every terminal is among the tabs again.
+     */
+    undockTerminal(id: number, into: HTMLElement): void;
+    /** Puts a terminal that was taken out back among the tabs, and selects it. */
+    dockTerminal(id: number): void;
     /** Ends the terminal's shell and removes it. The last one cannot be closed. */
     closeTerminal(id: number): void;
     /** What the terminal shows now, scrollback included (for tests). */

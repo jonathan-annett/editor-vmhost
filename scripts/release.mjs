@@ -13,7 +13,8 @@
 //   - the version in package.json is new: no tag `v<version>` exists;
 //   - the surface is approved by the owner (SURFACE.json), and matches the code;
 //   - nothing runs at install: no install script here or in a runtime dependency;
-//   - typecheck, the tests, and the demo's check in a real browser all pass.
+//   - typecheck, the tests, the demo's check in a real browser, and the check of the
+//     page's WebSocket beside the browser's own (docs/ws-shim-proof.md) all pass.
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -70,6 +71,14 @@ export function surfaceProblem(recorded) {
   return null;
 }
 
+/** What must pass before a release is made, in this order: what it is called here, and its script in package.json. */
+export const CHECKS = [
+  ["typecheck", "typecheck"],
+  ["the tests (the surface among them)", "test"],
+  ["Linux in the demo page, in a browser", "check"],
+  ["the page's WebSocket beside the browser's own, in a browser", "check:ws"],
+];
+
 const files = (dir) => readdirSync(dir).flatMap((name) => (statSync(join(dir, name)).isDirectory() ? files(join(dir, name)) : [join(dir, name)]));
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
@@ -88,9 +97,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const scripts = installScriptProblems(pkg, lock);
   if (scripts.length) stop(scripts.join("; "));
 
-  run("typecheck", "npm", ["run", "--silent", "typecheck"]);
-  run("the tests (the surface among them)", "npm", ["test", "--silent"]);
-  run("Linux in the demo page, in a browser", "npm", ["run", "--silent", "check"]);
+  for (const [name, script] of CHECKS) run(name, "npm", ["run", "--silent", script]);
   rmSync(join(root, "dist"), { recursive: true, force: true });
   run("build", "npm", ["run", "--silent", "build"]);
   const built = files(join(root, "dist")).map((f) => relative(root, f));

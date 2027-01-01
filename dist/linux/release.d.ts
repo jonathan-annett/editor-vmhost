@@ -15,3 +15,8 @@ export declare const DEBIAN_IMAGE_PATH = "/linux/image/v0.3.0-261211-8c60aa6/deb
  * for the guest.
  */
 export declare const DEBIAN_ROUTES: Readonly<Record<string, string>>;
+/**
+ * The proxy's site as an address to resolve its paths against: the one the
+ * editor gave, which has to be a site and nothing more, or the page's own.
+ */
+export declare function proxySite(given: string | undefined, page: string): string;

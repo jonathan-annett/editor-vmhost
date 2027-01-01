@@ -30,17 +30,25 @@ export interface SocketRequest {
 }
 
 export interface SocketEvents {
-  /** The handshake is done. `protocol` is the subprotocol the server chose, or "". */
+  /** The handshake is done. `protocol` is the subprotocol the server chose: one of those offered, or "" if none was offered. */
   onOpen(protocol: string): void;
   onMessage(data: string | ArrayBuffer): void;
-  /** Always the last call, and called once. `clean` if both sides said goodbye. */
-  onClose(code: number, reason: string, clean: boolean): void;
+  /**
+   * Always the last call, and called once. `clean` if both sides said goodbye. Not clean, with a code other
+   * than 1006: the server broke the protocol or sent too much, and this is the code it was told and why.
+   *
+   * `failed` tells the two kinds of ending that are not clean apart, as a browser does for a page (it tells an
+   * error for the first and none for the second). Failed: the connection could not be made, the server broke
+   * the protocol or sent too much, or this side gave it up (close() before it was open, abort()). Not failed: a
+   * connection that was open ended with no goodbye from the server, or with none in answer to ours in time.
+   */
+  onClose(code: number, reason: string, clean: boolean, failed: boolean): void;
 }
 
 export interface Socket {
   /** Sends a message. Ignored before onOpen and after closing began. */
   send(data: string | ArrayBuffer | Uint8Array): void;
-  /** Says goodbye (or, before onOpen, gives up). */
+  /** Says goodbye (or, before onOpen, gives up). With no code, a goodbye with no code and no reason, as a browser's close(). */
   close(code?: number, reason?: string): void;
   /** Drops the connection at once. */
   abort(): void;
@@ -112,10 +120,10 @@ class Inbox {
   private size = 0;
   constructor(private readonly reader: ReadableStreamDefaultReader<Uint8Array>) {}
 
-  /** False at the end of the stream. */
+  /** False at the end of the stream. A connection that breaks (it was reset) has ended there. */
   private async more(): Promise<boolean> {
-    const { done, value } = await this.reader.read();
-    if (done) return false;
+    const { done, value } = await this.reader.read().catch(() => ({ done: true, value: undefined }));
+    if (done || !value) return false;
     if (value.length) {
       this.parts.push(value);
       this.size += value.length;
@@ -182,7 +190,7 @@ export function runWebSocket(stream: ByteDuplex, request: SocketRequest, events:
     writes = writes.then(() => writer.write(bytes)).catch(() => {});
   };
 
-  const finish = (code: number, reason: string, clean: boolean) => {
+  const finish = (code: number, reason: string, clean: boolean, failed: boolean) => {
     if (state === "closed") return;
     state = "closed";
     clearTimeout(closeTimer);
@@ -191,12 +199,18 @@ export function runWebSocket(stream: ByteDuplex, request: SocketRequest, events:
       await reader.cancel().catch(() => {});
       await Promise.resolve(stream.close?.()).catch(() => {});
     });
-    events.onClose(code, reason, clean);
+    events.onClose(code, reason, clean, failed);
   };
+  /** The connection could not be made, or is given up: not clean, and a failure. */
+  const fail = () => finish(1006, "", false, true);
+  /** A connection that was open is over with no goodbye from the server: not clean, and no failure. */
+  const ended = () => finish(1006, "", false, false);
 
-  const sendClose = (code: number, reason: string) => {
+  /** The goodbye: a close frame with the code and the reason, or with nothing in it if there is no code. */
+  const sendClose = (code: number | undefined, reason: string) => {
     if (sentClose) return;
     sentClose = true;
+    if (code === undefined) return write(clientFrame(OP.CLOSE, new Uint8Array(0)));
     const text = encoder.encode(reason).subarray(0, 123);
     const payload = new Uint8Array(2 + text.length);
     payload[0] = code >>> 8;
@@ -216,16 +230,29 @@ export function runWebSocket(stream: ByteDuplex, request: SocketRequest, events:
     const [status, ...rest] = head.split("\r\n");
     if (!/^HTTP\/1\.1 101(\s|$)/.test(status)) throw new ProtocolError(1006, `the server answered "${status.slice(0, 80)}", not a WebSocket`);
     const headers = new Map<string, string>();
+    // Every line that names a subprotocol, with what it names: none of them is taken for another.
+    const chosen: string[] = [];
     for (const line of rest) {
       const colon = line.indexOf(":");
-      if (colon > 0) headers.set(line.slice(0, colon).trim().toLowerCase(), line.slice(colon + 1).trim());
+      if (colon <= 0) continue;
+      const name = line.slice(0, colon).trim().toLowerCase();
+      const value = line.slice(colon + 1).trim();
+      headers.set(name, value);
+      if (name === "sec-websocket-protocol") chosen.push(value);
     }
     if ((headers.get("upgrade") ?? "").toLowerCase() !== "websocket") throw new ProtocolError(1006, "the server did not upgrade to a WebSocket");
     if (headers.get("sec-websocket-accept") !== (await acceptFor(key))) throw new ProtocolError(1006, "the server's WebSocket answer does not match the request");
     if (headers.get("sec-websocket-extensions")) throw new ProtocolError(1006, "the server uses a WebSocket extension that was not offered");
-    const protocol = headers.get("sec-websocket-protocol") ?? "";
-    if (protocol && !request.protocols.includes(protocol)) throw new ProtocolError(1006, "the server chose a subprotocol that was not offered");
-    return protocol;
+    // The subprotocol, as a browser judges it. With none offered the answer names none. With some offered it
+    // names one of them, once, and as it was offered, case and all: an answer that names none, names nothing,
+    // names one twice or names a list is no answer to what was asked.
+    if (chosen.length > 1) throw new ProtocolError(1006, "the server named a subprotocol more than once");
+    if (!chosen.length) {
+      if (request.protocols.length) throw new ProtocolError(1006, "the server chose none of the subprotocols offered");
+      return "";
+    }
+    if (!request.protocols.includes(chosen[0])) throw new ProtocolError(1006, "the server chose a subprotocol that was not offered");
+    return chosen[0];
   }
 
   async function frames(): Promise<void> {
@@ -234,7 +261,7 @@ export function runWebSocket(stream: ByteDuplex, request: SocketRequest, events:
     let kind: number | null = null;
     for (;;) {
       const head = await inbox.take(2);
-      if (!head) return finish(1006, "", false);
+      if (!head) return ended();
       const fin = (head[0] & 0x80) !== 0;
       const opcode = head[0] & 0x0f;
       if (head[0] & 0x70) throw new ProtocolError(1002, "reserved bits set");
@@ -243,18 +270,18 @@ export function runWebSocket(stream: ByteDuplex, request: SocketRequest, events:
       if (opcode >= 8 && (!fin || length > 125)) throw new ProtocolError(1002, "bad control frame");
       if (length === 126) {
         const ext = await inbox.take(2);
-        if (!ext) return finish(1006, "", false);
+        if (!ext) return ended();
         length = (ext[0] << 8) | ext[1];
       } else if (length === 127) {
         const ext = await inbox.take(8);
-        if (!ext) return finish(1006, "", false);
+        if (!ext) return ended();
         const view = new DataView(ext.buffer);
         if (view.getUint32(0) !== 0) throw new ProtocolError(1009, "message too big");
         length = view.getUint32(4);
       }
       if (opcode < 8 && total + length > maxMessage) throw new ProtocolError(1009, "message too big");
       const payload = await inbox.take(length);
-      if (!payload) return finish(1006, "", false);
+      if (!payload) return ended();
 
       if (opcode === OP.PING) {
         if (!sentClose) write(clientFrame(OP.PONG, payload));
@@ -274,8 +301,16 @@ export function runWebSocket(stream: ByteDuplex, request: SocketRequest, events:
           }
         }
         sendClose(code === 1005 ? 1000 : code, "");
-        return finish(code, reason, true);
+        return finish(code, reason, true, false);
       } else if (opcode === OP.TEXT || opcode === OP.BINARY || opcode === OP.CONT) {
+        // After our own goodbye, what still arrives of messages is dropped unread, as by a browser, also if it is
+        // out of order or not text: only the server's goodbye is waited for.
+        if (state !== "open") {
+          parts = [];
+          total = 0;
+          kind = null;
+          continue;
+        }
         if (opcode === OP.CONT ? kind === null : kind !== null) throw new ProtocolError(1002, "frames out of order");
         if (opcode !== OP.CONT) kind = opcode;
         parts.push(payload);
@@ -291,8 +326,6 @@ export function runWebSocket(stream: ByteDuplex, request: SocketRequest, events:
         parts = [];
         total = 0;
         kind = null;
-        // After our own goodbye, what still arrives is dropped: only the server's goodbye is waited for.
-        if (state !== "open") continue;
         if (text) {
           let s: string;
           try {
@@ -311,7 +344,7 @@ export function runWebSocket(stream: ByteDuplex, request: SocketRequest, events:
   }
 
   void (async () => {
-    const timer = setTimeout(() => finish(1006, "", false), request.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+    const timer = setTimeout(fail, request.timeoutMs ?? DEFAULT_TIMEOUT_MS);
     try {
       const protocol = await handshake();
       clearTimeout(timer);
@@ -327,9 +360,9 @@ export function runWebSocket(stream: ByteDuplex, request: SocketRequest, events:
       if (err instanceof ProtocolError && now !== "connecting" && err.code !== 1006) {
         // Tell the server why, then go: it broke the protocol, so its goodbye is not waited for.
         sendClose(err.code, err.message);
-        finish(err.code, err.message, false);
+        finish(err.code, err.message, false, true);
       } else {
-        finish(1006, "", false);
+        fail();
       }
     }
   })();
@@ -340,16 +373,21 @@ export function runWebSocket(stream: ByteDuplex, request: SocketRequest, events:
       if (typeof data === "string") write(clientFrame(OP.TEXT, encoder.encode(data)));
       else write(clientFrame(OP.BINARY, data instanceof Uint8Array ? data : new Uint8Array(data)));
     },
-    close(code = 1000, reason = "") {
-      if (state === "connecting") return finish(1006, "", false);
+    close(code, reason = "") {
+      if (state === "connecting") return fail();
       if (state !== "open") return;
       state = "closing";
       sendClose(code, reason);
-      // A server that never says goodbye is not waited for long.
-      closeTimer = setTimeout(() => finish(1006, "", false), CLOSE_WAIT_MS);
+      // A server that never says goodbye is not waited for long. No answer is no failure: a browser, which waits
+      // longer, then tells a page a close that is not clean and no error. The wait is for the answer to the
+      // goodbye, so it begins when the goodbye is written: what was sent before it is written first, and a
+      // stream that is slow to take a large message is given the time it needs.
+      void writes.then(() => {
+        if (state === "closing") closeTimer = setTimeout(ended, CLOSE_WAIT_MS);
+      });
     },
     abort() {
-      finish(1006, "", false);
+      fail();
     },
   };
 }

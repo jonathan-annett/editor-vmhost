@@ -20,9 +20,7 @@ export declare function serveSocket(request: unknown, connect: BoxConnect | null
     up(message: unknown): void;
     drop(): void;
 };
-export interface PreviewHostOptions {
-    /** The preview origin ("https://preview.example"). Never the editor's own. */
-    origin: string;
+export interface PreviewLinkOptions {
     /** The box's fetch now, or null if there is no box. Asked at every request. */
     fetch: () => BoxFetch | null;
     /** The box's connect now, for WebSockets, or null if there is no box. Asked at every socket. */
@@ -31,22 +29,30 @@ export interface PreviewHostOptions {
     onLocation?: (port: number, path: string) => void;
 }
 /**
- * The preview's frame and its connection. Put `frame` in the page, then
- * `navigate()`. The frame is the bridge page on the preview origin; the
- * box's pages are shown in a frame inside it.
+ * The editor's end of the port to its preview: what arrives on it is
+ * answered with the box's fetch and connect, and the other end is told
+ * where to go. It makes no frame and knows no origin.
+ *
+ * An editor whose preview has a service worker and pages of its own gives
+ * the port it has to them with `take()`. Where that port leads is then the
+ * editor's to answer for: nothing here can tell, and **pages of the box
+ * must never be shown on the editor's own origin**. What arrives is
+ * checked all the same, whoever sends it. An editor that gives the preview
+ * an origin to itself uses `PreviewHost`, which makes the port.
  */
-export declare class PreviewHost {
-    private readonly opts;
-    readonly frame: HTMLIFrameElement;
+export declare class PreviewLink {
+    private readonly link;
     private port;
     private wanted;
     private readonly inFlight;
     private readonly sockets;
-    private readonly onMessage;
-    private connected;
-    /** Settles once the bridge page is connected: from then on the preview origin's pages can be answered. */
-    readonly ready: Promise<void>;
-    constructor(opts: PreviewHostOptions);
+    constructor(link: PreviewLinkOptions);
+    /**
+     * Takes `port` as the way to the preview, in place of the one before.
+     * The other end began anew, so the pages that had sockets are gone, and
+     * it is told where to go if that was said before.
+     */
+    take(port: MessagePort): void;
     /** Shows http://localhost:<port><path> of the box. */
     navigate(port: number, path?: string): void;
     reload(): void;
@@ -57,13 +63,42 @@ export declare class PreviewHost {
      * `html`). Rejects with the reason if there is nothing to look at.
      */
     look(html?: boolean, timeoutMs?: number): Promise<PreviewLook>;
+    /** Ends what is being answered, and lets the port go. */
+    dispose(): void;
+    private fromBridge;
+    private dropSockets;
+    /** A page of the box opened a WebSocket: `back` is that socket's own port. */
+    private socket;
+}
+export interface PreviewHostOptions extends PreviewLinkOptions {
+    /** The preview origin ("https://preview.example"). Never the editor's own. */
+    origin: string;
+    /**
+     * A frame of the editor's own making, for an editor whose preview has
+     * pages of its own in place of the bridge page: it shows a page on the
+     * preview origin that does as the bridge page does (bridge.ts). Nothing
+     * of it is set or changed here: its address, what it is allowed and its
+     * place in the page are the editor's. It is heard only while its page is
+     * on `origin`. Left out, the frame is made here, and shows the bridge page.
+     */
+    frame?: HTMLIFrameElement;
+}
+/**
+ * The preview's frame and its connection. Put `frame` in the page, then
+ * `navigate()`. The frame is the bridge page on the preview origin; the
+ * box's pages are shown in a frame inside it.
+ */
+export declare class PreviewHost extends PreviewLink {
+    private readonly opts;
+    readonly frame: HTMLIFrameElement;
+    private readonly onMessage;
+    private connected;
+    /** Settles once the bridge page is connected: from then on the preview origin's pages can be answered. */
+    readonly ready: Promise<void>;
+    constructor(opts: PreviewHostOptions);
     /** The address of http://localhost:<port><path> of the box on the preview origin. */
     address(port: number, path?: string): string;
     dispose(): void;
     /** The bridge page says it is ready (again, after a reload of the frame): give it a port of its own. */
     private message;
-    private fromBridge;
-    private dropSockets;
-    /** A page of the box opened a WebSocket: `back` is that socket's own port. */
-    private socket;
 }

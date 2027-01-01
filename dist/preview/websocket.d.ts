@@ -19,16 +19,24 @@ export interface SocketRequest {
     maxMessage?: number;
 }
 export interface SocketEvents {
-    /** The handshake is done. `protocol` is the subprotocol the server chose, or "". */
+    /** The handshake is done. `protocol` is the subprotocol the server chose: one of those offered, or "" if none was offered. */
     onOpen(protocol: string): void;
     onMessage(data: string | ArrayBuffer): void;
-    /** Always the last call, and called once. `clean` if both sides said goodbye. */
-    onClose(code: number, reason: string, clean: boolean): void;
+    /**
+     * Always the last call, and called once. `clean` if both sides said goodbye. Not clean, with a code other
+     * than 1006: the server broke the protocol or sent too much, and this is the code it was told and why.
+     *
+     * `failed` tells the two kinds of ending that are not clean apart, as a browser does for a page (it tells an
+     * error for the first and none for the second). Failed: the connection could not be made, the server broke
+     * the protocol or sent too much, or this side gave it up (close() before it was open, abort()). Not failed: a
+     * connection that was open ended with no goodbye from the server, or with none in answer to ours in time.
+     */
+    onClose(code: number, reason: string, clean: boolean, failed: boolean): void;
 }
 export interface Socket {
     /** Sends a message. Ignored before onOpen and after closing began. */
     send(data: string | ArrayBuffer | Uint8Array): void;
-    /** Says goodbye (or, before onOpen, gives up). */
+    /** Says goodbye (or, before onOpen, gives up). With no code, a goodbye with no code and no reason, as a browser's close(). */
     close(code?: number, reason?: string): void;
     /** Drops the connection at once. */
     abort(): void;

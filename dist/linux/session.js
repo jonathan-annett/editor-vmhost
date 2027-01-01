@@ -33,7 +33,7 @@ import { ConsoleRouter, createKernel, decodeSnapshot, encodeSnapshot } from "unk
 import { unixFolder } from "../fs/unix-folder.js";
 import { clipboardKey, osc52Text, PBCOPY_PATH, PBCOPY_SCRIPT } from "./clipboard.js";
 import { VMHOST_PATH, vmhostScript } from "../vmhost/guest.js";
-import { DEBIAN_IMAGE_PATH, DEBIAN_ROUTES, UNKERNEL_RELEASE } from "./release.js";
+import { DEBIAN_IMAGE_PATH, DEBIAN_ROUTES, UNKERNEL_RELEASE, proxySite } from "./release.js";
 /**
  * Guest memory in MiB. The kernel never gives memory back while it runs, so
  * this is also the most the tab can lose to it.
@@ -136,12 +136,12 @@ const SHELL_MIN_MS = 2000;
 /** What the SDK reports about its devices (the disk made or opened, hosts the network cannot reach): not errors. */
 const log = (message) => console.debug(`${label}: ${message}`);
 /** What Debian boots with: its image, its disk and its network. */
-function debianOptions(relay) {
+function debianOptions(relay, proxy) {
     return {
         worker: true,
         log,
         // The worker fetches the image itself, so it needs whole addresses.
-        distro: new URL(DEBIAN_IMAGE_PATH, location.href).href,
+        distro: new URL(DEBIAN_IMAGE_PATH, proxy).href,
         memoryMiB: MEMORY_MIB.debian,
         // The origin private file system only opens in a worker. Optional: if it cannot be had, boot without (vm.skippedDisks).
         disks: [{ kind: "data", template: "bundled", backend: "opfs", optional: true }],
@@ -151,16 +151,16 @@ function debianOptions(relay) {
             backend: {
                 kind: "wisp",
                 servers: relay ? [relay] : [],
-                routes: Object.fromEntries(Object.entries(DEBIAN_ROUTES).map(([host, path]) => [host, new URL(path, location.href).href])),
+                routes: Object.fromEntries(Object.entries(DEBIAN_ROUTES).map(([host, path]) => [host, new URL(path, proxy).href])),
             },
         },
     };
 }
 const baseOptions = () => ({ worker: true, log, memoryMiB: MEMORY_MIB.base });
 /** Debian with its disk and network, else the base system. */
-async function boot(relay) {
+async function boot(relay, proxy) {
     try {
-        return { vm: await createKernel(debianOptions(relay)), system: "debian", fallback: null };
+        return { vm: await createKernel(debianOptions(relay, proxy)), system: "debian", fallback: null };
     }
     catch (err) {
         console.warn(`${label}: Debian could not be started, starting the base system`, err);
@@ -172,8 +172,8 @@ async function boot(relay) {
  * and network, and `folder` served again where it was mounted. Rejects if
  * anything is not as the snapshot needs it (the disk written since, for one).
  */
-async function resume(info, bytes, mountAt, folder) {
-    const options = info.system === "debian" ? debianOptions(info.relay) : baseOptions();
+async function resume(info, bytes, mountAt, folder, proxy) {
+    const options = info.system === "debian" ? debianOptions(info.relay, proxy) : baseOptions();
     const vm = await createKernel({ ...options, restore: decodeSnapshot(bytes), mounts: { [mountAt]: folder } });
     return { vm, system: info.system, fallback: null };
 }
@@ -181,6 +181,7 @@ const MAC = /Mac|iPhone|iPad/.test(navigator.platform);
 /** Boots Linux, mounts `dir` and shows a shell in `el`. Rejects (after cleaning up) if any of that fails. */
 export async function startLinux(el, dir, opts) {
     const account = checkedUser(opts.user);
+    const proxy = proxySite(opts.proxy, location.href);
     label = opts.label ?? "linux";
     let vm;
     let stopped = false;
@@ -189,7 +190,10 @@ export async function startLinux(el, dir, opts) {
     let folder;
     let stopListening = () => { };
     const tabs = [];
+    /** The terminal that was selected or typed into last. */
     let active;
+    /** Of the terminals among the tabs, the one that is shown. */
+    let docked;
     let nextId = 1;
     /** Something was typed into a terminal: there may be work in it that a reload would end. */
     let used = false;
@@ -232,7 +236,14 @@ export async function startLinux(el, dir, opts) {
         const fitAddon = new FitAddon();
         term.loadAddon(fitAddon);
         term.open(host);
-        const tab = { id: nextId++, el: host, term, fitAddon, shell: undefined, title: "", closed: false };
+        const tab = { id: nextId++, el: host, term, fitAddon, shell: undefined, title: "", closed: false, apart: false };
+        // With more than one terminal to be seen, the one the user types into is the one that is meant.
+        term.textarea?.addEventListener("focus", () => {
+            if (tab.closed || active === tab)
+                return;
+            active = tab;
+            opts.onTerminals?.();
+        });
         term.attachCustomKeyEventHandler((e) => {
             if (e.type !== "keydown")
                 return true;
@@ -264,17 +275,64 @@ export async function startLinux(el, dir, opts) {
         tabs.push(tab);
         return tab;
     }
+    /** Whether an element can be seen at all: one that is hidden, or in something hidden, has no size to fit to. */
+    const seen = (element) => element.getClientRects().length > 0;
+    /**
+     * Draws a terminal anew. What came while it was hidden may have been drawn then, with nothing to measure its
+     * letters by: each was then given a whole cell more room, and the text stood spread out until something drew
+     * it again (a click in it did). A program that is told its size as another terminal is selected does just
+     * that: every terminal but the last after a resume. So it is drawn anew whenever it is shown.
+     */
+    const redraw = (tab) => tab.term.refresh(0, tab.term.rows - 1);
+    /** Shows `tab` as the one of the tabs that is seen. */
+    function show(tab) {
+        for (const t of tabs)
+            if (!t.apart)
+                t.el.hidden = t !== tab;
+        docked = tab;
+    }
     function select(tab) {
         if (tab.closed)
             return;
-        for (const t of tabs)
-            t.el.hidden = t !== tab;
+        if (!tab.apart)
+            show(tab);
         active = tab;
         for (const text of kernelBacklog.splice(0))
             tab.term.write(text);
         fit();
+        redraw(tab);
         tab.term.focus();
         opts.onTerminals?.();
+    }
+    /** The tab to show when the one at `at` is no longer among the tabs: the next one, or else the one before. */
+    const tabNear = (at) => tabs.slice(at).find((t) => !t.apart) ?? tabs.slice(0, at).reverse().find((t) => !t.apart);
+    function undock(tab, into) {
+        if (tab.closed)
+            return;
+        if (into.ownerDocument !== el.ownerDocument)
+            throw new Error("A terminal stays in the page it was made in.");
+        const at = tabs.indexOf(tab);
+        tab.apart = true;
+        tab.el.hidden = false;
+        into.append(tab.el);
+        sizes.observe(tab.el);
+        if (docked === tab) {
+            docked = undefined;
+            const next = tabNear(at);
+            if (next) {
+                show(next);
+                redraw(next);
+            }
+        }
+        select(tab);
+    }
+    function dock(tab) {
+        if (tab.closed || !tab.apart)
+            return;
+        sizes.unobserve(tab.el);
+        tab.apart = false;
+        el.append(tab.el);
+        select(tab);
     }
     function dropTab(tab) {
         if (tab.closed)
@@ -288,22 +346,37 @@ export async function startLinux(el, dir, opts) {
         catch {
             // ended already
         }
+        sizes.unobserve(tab.el);
         tab.term.dispose();
         tab.el.remove();
+        if (docked === tab) {
+            // Another tab takes its place, and does not take the keyboard from a terminal that is apart.
+            docked = undefined;
+            const next = tabNear(at);
+            if (next) {
+                show(next);
+                fit();
+                redraw(next);
+            }
+        }
         if (active === tab) {
             active = undefined;
-            const next = tabs[Math.min(at, tabs.length - 1)];
+            const next = docked ?? tabs[Math.min(at, tabs.length - 1)];
             if (next)
                 select(next);
         }
         opts.onTerminals?.();
     }
+    /** Fits every terminal that is shown to its element: the tab that is selected, and each that is apart. */
     function fit() {
-        const tab = active;
-        if (stopped || !tab || !tab.el.offsetParent)
-            return; // hidden: xterm would measure nothing
-        tab.fitAddon.fit();
-        tab.shell?.resize(tab.term.cols, tab.term.rows);
+        if (stopped)
+            return;
+        for (const tab of tabs) {
+            if ((!tab.apart && tab !== docked) || !seen(tab.el))
+                continue; // hidden: xterm would measure nothing
+            tab.fitAddon.fit();
+            tab.shell?.resize(tab.term.cols, tab.term.rows);
+        }
     }
     async function stop() {
         if (stopped)
@@ -349,7 +422,7 @@ export async function startLinux(el, dir, opts) {
         if (info && saved) {
             const again = makeFolder(info.system === "debian", info.at);
             try {
-                booted = await resume(info, saved, opts.mountAt, again);
+                booted = await resume(info, saved, opts.mountAt, again, proxy);
                 resumedFrom = info;
                 served = again;
             }
@@ -359,7 +432,7 @@ export async function startLinux(el, dir, opts) {
         }
         await opts.suspended.drop();
         const relay = resumedFrom ? resumedFrom.relay : (opts.relay ?? null);
-        booted ??= await boot(relay);
+        booted ??= await boot(relay, proxy);
         const kernel = (vm = booted.vm);
         const { system, fallback } = booted;
         const bootMs = Math.round(performance.now() - t0);
@@ -564,12 +637,22 @@ export async function startLinux(el, dir, opts) {
             flush: () => mounted.flush(),
             stop,
             // The shell's own title is "user@host: directory": the directory is the part that tells tabs apart.
-            terminals: () => tabs.map((t, n) => ({ id: t.id, title: `${n + 1}: ${t.title.replace(/^\S+@\S+:\s*/, "") || "shell"}`, active: t === active })),
+            terminals: () => tabs.map((t, n) => ({ id: t.id, title: `${n + 1}: ${t.title.replace(/^\S+@\S+:\s*/, "") || "shell"}`, active: t === active, apart: t.apart, shown: t.apart || t === docked })),
             addTerminal,
             selectTerminal: (id) => {
                 const tab = byId(id);
                 if (tab)
                     select(tab);
+            },
+            undockTerminal: (id, into) => {
+                const tab = byId(id);
+                if (tab)
+                    undock(tab, into);
+            },
+            dockTerminal: (id) => {
+                const tab = byId(id);
+                if (tab)
+                    dock(tab);
             },
             closeTerminal: (id) => {
                 const tab = byId(id);

@@ -1,8 +1,9 @@
-// The editor's side of the preview (see protocol.ts): an iframe on the
-// preview origin, and the answering of what it asks for. It knows nothing
-// of Linux: it is given a function that fetches from the box.
+// The editor's side of the preview (see protocol.ts): the answering of
+// what the preview asks for, over a port (PreviewLink), and an iframe on the
+// preview origin that makes that port (PreviewHost). It knows nothing of
+// Linux: it is given a function that fetches from the box.
 
-import { BRIDGE_PATH, MAX_SOCKETS, MAX_SOCKET_MESSAGE, boxUrl, checkLook, checkRequest, checkSocket, checkSocketUp, previewLocation, type PreviewLook, type PreviewReply, type SocketDown } from "./protocol.js";
+import { BRIDGE_PATH, MAX_SOCKETS, MAX_SOCKET_MESSAGE, SOCKET_FEATURES, boxUrl, checkLook, checkRequest, checkSocket, checkSocketUp, previewLocation, type PreviewLook, type PreviewReply, type SocketDown } from "./protocol.js";
 import { runWebSocket, type ByteDuplex, type Socket } from "./websocket.js";
 
 /** Fetches from the box: `url` is http://localhost:<port>/… as seen from inside it. */
@@ -74,12 +75,21 @@ export async function answer(request: unknown, fetch: BoxFetch | null, reply: (m
 export function serveSocket(request: unknown, connect: BoxConnect | null, down: (message: SocketDown, transfer?: Transferable[]) => void, done: () => void): { up(message: unknown): void; drop(): void } {
   let socket: Socket | null = null;
   let over = false;
-  let waiting: { code: number; reason: string } | null = null;
-  const end = (code: number, reason: string, clean: boolean) => {
+  /** Whether the page was told that the socket is open: from then on there is a WebSocket to say a goodbye on. */
+  let opened = false;
+  // `error` is whether a browser would tell the page an error before this close: for every close that is not
+  // clean but that of a connection that was open and just ended. Only then is anything said of it, and a script
+  // that knows nothing of it tells an error before every close that is not clean, as the first ones did.
+  const end = (code: number, reason: string, clean: boolean, error = !clean) => {
     if (over) return;
     over = true;
-    down({ type: "close", code, reason, clean });
+    down(clean || error ? { type: "close", code, reason, clean } : { type: "close", code, reason, clean, error: false });
     done();
+  };
+  /** Lets the socket go at once, with no goodbye: the connection is ended if there is one, and closed on arrival if not. */
+  const giveUp = () => {
+    if (socket) socket.abort();
+    else end(1006, "", false);
   };
   const req = checkSocket(request);
   if (!req || !connect) {
@@ -95,11 +105,16 @@ export function serveSocket(request: unknown, connect: BoxConnect | null, down: 
           { host: `localhost:${req.port}`, path: req.path, protocols: req.protocols, origin: `http://localhost:${req.port}`, maxMessage: MAX_SOCKET_MESSAGE },
           {
             onOpen: (protocol) => {
-              down({ type: "open", protocol });
-              if (waiting) socket?.close(waiting.code, waiting.reason);
+              opened = true;
+              // The page's script is told what this side takes, so that it sends nothing an older one would refuse.
+              down({ type: "open", protocol, features: [...SOCKET_FEATURES] });
             },
             onMessage: (data) => (typeof data === "string" ? down({ type: "message", data }) : down({ type: "message", data }, [data])),
-            onClose: end,
+            // The client says why it failed a server that broke the protocol, and with which code it told the
+            // server so. A page is told of a failed connection only that it failed, as by a browser: 1006 and
+            // no reason. A message over the bound is the editor's own refusal, and the page is told that. A
+            // connection that was open and ended with no goodbye has not failed: the page is told 1006 and no error.
+            onClose: (code, reason, clean, failed) => (clean || code === 1009 ? end(code, reason, clean) : end(1006, "", false, failed)),
           },
         );
       },
@@ -113,19 +128,19 @@ export function serveSocket(request: unknown, connect: BoxConnect | null, down: 
       // A page that sends what a WebSocket could not is not served further.
       if (!m) return void (socket ? socket.abort() : end(1006, "", false));
       if (m.type === "send") socket?.send(m.data);
-      else if (socket) socket.close(m.code, m.reason);
-      else waiting = m; // closed while connecting: said once it is open, as the RFC wants
+      else if (opened) socket!.close(m.code, m.reason);
+      // A goodbye before the page was told the socket is open: the page gave the attempt up, as a browser's
+      // close() while connecting fails the connection. It is let go at once and its place given back: a
+      // handshake under way is cut off with no goodbye (there is no WebSocket yet to say one on), and a
+      // connection still to come is closed when it arrives, with nothing spoken on it. A script that waits to
+      // be told is told what a browser tells: a close that is not clean, and an error before it.
+      else giveUp();
     },
-    drop() {
-      if (socket) socket.abort();
-      else end(1006, "", false);
-    },
+    drop: giveUp,
   };
 }
 
-export interface PreviewHostOptions {
-  /** The preview origin ("https://preview.example"). Never the editor's own. */
-  origin: string;
+export interface PreviewLinkOptions {
   /** The box's fetch now, or null if there is no box. Asked at every request. */
   fetch: () => BoxFetch | null;
   /** The box's connect now, for WebSockets, or null if there is no box. Asked at every socket. */
@@ -135,30 +150,36 @@ export interface PreviewHostOptions {
 }
 
 /**
- * The preview's frame and its connection. Put `frame` in the page, then
- * `navigate()`. The frame is the bridge page on the preview origin; the
- * box's pages are shown in a frame inside it.
+ * The editor's end of the port to its preview: what arrives on it is
+ * answered with the box's fetch and connect, and the other end is told
+ * where to go. It makes no frame and knows no origin.
+ *
+ * An editor whose preview has a service worker and pages of its own gives
+ * the port it has to them with `take()`. Where that port leads is then the
+ * editor's to answer for: nothing here can tell, and **pages of the box
+ * must never be shown on the editor's own origin**. What arrives is
+ * checked all the same, whoever sends it. An editor that gives the preview
+ * an origin to itself uses `PreviewHost`, which makes the port.
  */
-export class PreviewHost {
-  readonly frame = document.createElement("iframe");
+export class PreviewLink {
   private port: MessagePort | null = null;
   private wanted: { port: number; path: string } | null = null;
   private readonly inFlight = new Set<AbortController>();
   private readonly sockets = new Set<{ drop(): void }>();
-  private readonly onMessage = (e: MessageEvent) => this.message(e);
-  private connected!: () => void;
-  /** Settles once the bridge page is connected: from then on the preview origin's pages can be answered. */
-  readonly ready = new Promise<void>((resolve) => (this.connected = resolve));
 
-  constructor(private readonly opts: PreviewHostOptions) {
-    if (new URL(opts.origin).origin === location.origin) throw new Error("The preview origin must not be the editor's own.");
-    this.frame.className = "preview-frame";
-    this.frame.title = "Preview of a server in Linux";
-    // Another origin, so scripts and its own origin's storage are safe to allow. It may not navigate the editor away.
-    this.frame.setAttribute("sandbox", "allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-downloads");
-    this.frame.referrerPolicy = "no-referrer";
-    this.frame.src = new URL(BRIDGE_PATH, opts.origin).href;
-    window.addEventListener("message", this.onMessage);
+  constructor(private readonly link: PreviewLinkOptions) {}
+
+  /**
+   * Takes `port` as the way to the preview, in place of the one before.
+   * The other end began anew, so the pages that had sockets are gone, and
+   * it is told where to go if that was said before.
+   */
+  take(port: MessagePort): void {
+    this.port?.close();
+    this.dropSockets();
+    this.port = port;
+    port.onmessage = (m) => this.fromBridge(m);
+    if (this.wanted) port.postMessage({ type: "navigate", ...this.wanted });
   }
 
   /** Shows http://localhost:<port><path> of the box. */
@@ -200,40 +221,19 @@ export class PreviewHost {
     });
   }
 
-  /** The address of http://localhost:<port><path> of the box on the preview origin. */
-  address(port: number, path = "/"): string {
-    return new URL(`/vm/${port}${path.startsWith("/") ? path : `/${path}`}`, this.opts.origin).href;
-  }
-
+  /** Ends what is being answered, and lets the port go. */
   dispose(): void {
-    window.removeEventListener("message", this.onMessage);
     for (const c of this.inFlight) c.abort();
     this.inFlight.clear();
     this.dropSockets();
     this.port?.close();
     this.port = null;
-    this.frame.remove();
-  }
-
-  /** The bridge page says it is ready (again, after a reload of the frame): give it a port of its own. */
-  private message(e: MessageEvent): void {
-    if (e.origin !== new URL(this.opts.origin).origin || e.source !== this.frame.contentWindow) return;
-    if ((e.data as { type?: string } | null)?.type !== "preview:ready") return;
-    this.port?.close();
-    // The bridge page loaded anew, so the pages that had these are gone.
-    this.dropSockets();
-    const channel = new MessageChannel();
-    this.port = channel.port1;
-    channel.port1.onmessage = (m) => this.fromBridge(m);
-    this.frame.contentWindow!.postMessage({ type: "preview:connect" }, new URL(this.opts.origin).origin, [channel.port2]);
-    if (this.wanted) channel.port1.postMessage({ type: "navigate", ...this.wanted });
-    this.connected();
   }
 
   private fromBridge(m: MessageEvent): void {
     const data = m.data as { type?: string; request?: unknown; port?: unknown; path?: unknown } | null;
     if (data?.type === "location") {
-      if (typeof data.port === "number" && typeof data.path === "string") this.opts.onLocation?.(data.port, data.path.slice(0, 2048));
+      if (typeof data.port === "number" && typeof data.path === "string") this.link.onLocation?.(data.port, data.path.slice(0, 2048));
       return;
     }
     if (data?.type === "socket") return this.socket((m.data as { socket?: unknown }).socket, m.ports[0]);
@@ -245,7 +245,7 @@ export class PreviewHost {
     back.onmessage = (c) => {
       if ((c.data as { type?: string } | null)?.type === "cancel") abort.abort();
     };
-    void answer(data.request, this.opts.fetch(), (message, transfer) => back.postMessage(message, transfer ?? []), abort.signal).finally(() => {
+    void answer(data.request, this.link.fetch(), (message, transfer) => back.postMessage(message, transfer ?? []), abort.signal).finally(() => {
       this.inFlight.delete(abort);
       back.close();
     });
@@ -265,7 +265,7 @@ export class PreviewHost {
     }
     const served = serveSocket(
       request,
-      this.opts.connect?.() ?? null,
+      this.link.connect?.() ?? null,
       (message, transfer) => back.postMessage(message, transfer ?? []),
       () => {
         this.sockets.delete(served);
@@ -276,5 +276,70 @@ export class PreviewHost {
     back.onmessage = (e) => served.up(e.data);
     // The page went away without a goodbye (Chrome tells; elsewhere the page's own pagehide does).
     back.addEventListener("close", () => served.drop());
+  }
+}
+
+export interface PreviewHostOptions extends PreviewLinkOptions {
+  /** The preview origin ("https://preview.example"). Never the editor's own. */
+  origin: string;
+  /**
+   * A frame of the editor's own making, for an editor whose preview has
+   * pages of its own in place of the bridge page: it shows a page on the
+   * preview origin that does as the bridge page does (bridge.ts). Nothing
+   * of it is set or changed here: its address, what it is allowed and its
+   * place in the page are the editor's. It is heard only while its page is
+   * on `origin`. Left out, the frame is made here, and shows the bridge page.
+   */
+  frame?: HTMLIFrameElement;
+}
+
+/**
+ * The preview's frame and its connection. Put `frame` in the page, then
+ * `navigate()`. The frame is the bridge page on the preview origin; the
+ * box's pages are shown in a frame inside it.
+ */
+export class PreviewHost extends PreviewLink {
+  readonly frame: HTMLIFrameElement;
+  private readonly onMessage = (e: MessageEvent) => this.message(e);
+  private connected!: () => void;
+  /** Settles once the bridge page is connected: from then on the preview origin's pages can be answered. */
+  readonly ready = new Promise<void>((resolve) => (this.connected = resolve));
+
+  constructor(private readonly opts: PreviewHostOptions) {
+    super(opts);
+    if (new URL(opts.origin).origin === location.origin) throw new Error("The preview origin must not be the editor's own.");
+    if (opts.frame) this.frame = opts.frame;
+    else {
+      this.frame = document.createElement("iframe");
+      this.frame.className = "preview-frame";
+      this.frame.title = "Preview of a server in Linux";
+      // Another origin, so scripts and its own origin's storage are safe to allow. It may not navigate the editor away.
+      this.frame.setAttribute("sandbox", "allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-downloads");
+      this.frame.referrerPolicy = "no-referrer";
+      this.frame.src = new URL(BRIDGE_PATH, opts.origin).href;
+    }
+    window.addEventListener("message", this.onMessage);
+  }
+
+  /** The address of http://localhost:<port><path> of the box on the preview origin. */
+  address(port: number, path = "/"): string {
+    return new URL(`/vm/${port}${path.startsWith("/") ? path : `/${path}`}`, this.opts.origin).href;
+  }
+
+  override dispose(): void {
+    window.removeEventListener("message", this.onMessage);
+    super.dispose();
+    // A frame the editor made is the editor's to take away.
+    if (!this.opts.frame) this.frame.remove();
+  }
+
+  /** The bridge page says it is ready (again, after a reload of the frame): give it a port of its own. */
+  private message(e: MessageEvent): void {
+    if (e.origin !== new URL(this.opts.origin).origin || e.source !== this.frame.contentWindow) return;
+    if ((e.data as { type?: string } | null)?.type !== "preview:ready") return;
+    const channel = new MessageChannel();
+    this.frame.contentWindow!.postMessage({ type: "preview:connect" }, new URL(this.opts.origin).origin, [channel.port2]);
+    this.take(channel.port1);
+    this.connected();
   }
 }

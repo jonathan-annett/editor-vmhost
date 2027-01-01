@@ -28,6 +28,13 @@
 //   Storing one would give apt an index that no longer matches its
 //   signature.
 //
+// - It may be a service of its own, on another site than the editor's
+//   (an editor with no server of its own to put it on). Then the pages that
+//   may use it are listed (LINUX_PROXY_ORIGINS), and only they are told that
+//   their scripts may read its answers; with no list, no page elsewhere can.
+//   This keeps other sites' pages from using it; it keeps nobody from asking
+//   with a program of their own, which is why the paths are narrow.
+//
 // It is a public proxy to those paths for anyone who finds it. Keep the list
 // short and the patterns tight, and give the bucket a lifecycle rule.
 
@@ -182,9 +189,52 @@ function fill(target: LinuxTarget, bucket: CacheBucket): Promise<void> {
 
 export interface LinuxProxyEnv {
   LINUX_CACHE: CacheBucket;
+  /**
+   * Origins of pages on other sites that may use this proxy ("https://editor.example"),
+   * separated by spaces. Left out: only pages of the proxy's own site can.
+   */
+  LINUX_PROXY_ORIGINS?: string;
+}
+
+/** What a page elsewhere may send (the proxy itself passes on none but the conditions), and what it may read. */
+const PAGE_MAY_SEND = "range, if-range, if-modified-since, if-none-match, cache-control, pragma, accept";
+const PAGE_MAY_READ = "content-length, content-range, accept-ranges, etag, last-modified, x-linux-cache";
+
+/** The request's origin, if it is a listed page of another site. */
+function listedPage(request: Request, env: LinuxProxyEnv): string | null {
+  const origin = request.headers.get("origin");
+  if (!origin || !env.LINUX_PROXY_ORIGINS) return null;
+  return env.LINUX_PROXY_ORIGINS.split(/\s+/).includes(origin) ? origin : null;
 }
 
 export async function linuxProxy(request: Request, env: LinuxProxyEnv, ctx: { waitUntil(promise: Promise<unknown>): void }): Promise<Response> {
+  const page = listedPage(request, env);
+  if (request.method === "OPTIONS" && page && request.headers.has("access-control-request-method")) {
+    // The browser asks first whether that page may send such a request.
+    return new Response(null, {
+      status: 204,
+      headers: {
+        "access-control-allow-origin": page,
+        "access-control-allow-methods": "GET, HEAD",
+        "access-control-allow-headers": PAGE_MAY_SEND,
+        "access-control-max-age": "86400",
+        vary: "Origin",
+      },
+    });
+  }
+  const response = await answer(request, env, ctx);
+  if (!env.LINUX_PROXY_ORIGINS) return response;
+  // With a list, an answer depends on who asked: say so to anything that keeps answers.
+  const headers = new Headers(response.headers);
+  headers.append("vary", "Origin");
+  if (page) {
+    headers.set("access-control-allow-origin", page);
+    headers.set("access-control-expose-headers", PAGE_MAY_READ);
+  }
+  return new Response(response.body, { status: response.status, headers });
+}
+
+async function answer(request: Request, env: LinuxProxyEnv, ctx: { waitUntil(promise: Promise<unknown>): void }): Promise<Response> {
   if (request.method !== "GET" && request.method !== "HEAD") return new Response("Method not allowed", { status: 405, headers: { allow: "GET, HEAD" } });
   const url = new URL(request.url);
   const target = !url.search || BLOCK_QUERY.test(url.search) ? linuxTarget(url.pathname) : null;

@@ -19,3 +19,21 @@ export const DEBIAN_IMAGE_PATH = `/linux/image/${UNKERNEL_RELEASE}/debian.erofs`
 export const DEBIAN_ROUTES: Readonly<Record<string, string>> = {
   "deb.debian.org": "/linux/deb",
 };
+
+/**
+ * The proxy's site as an address to resolve its paths against: the one the
+ * editor gave, which has to be a site and nothing more, or the page's own.
+ */
+export function proxySite(given: string | undefined, page: string): string {
+  if (given === undefined) return new URL(page).origin;
+  let url: URL;
+  try {
+    url = new URL(given);
+  } catch {
+    throw new Error(`The proxy's address is not one: ${given}`);
+  }
+  if ((url.protocol !== "https:" && url.protocol !== "http:") || url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
+    throw new Error(`The proxy's address has to be a site and nothing more ("https://files.example"): ${given}`);
+  }
+  return url.origin;
+}

@@ -54,7 +54,14 @@ export interface PreviewSocket {
     /** Subprotocols offered. */
     protocols: string[];
 }
-/** What the page sends on the socket's port. */
+/**
+ * What the page sends on the socket's port: messages, and one goodbye.
+ *
+ * A goodbye has a code and a reason, or neither. The form with neither came later (the feature
+ * "close-no-code"): it is the page's `close()` with no code, and the server is told a goodbye with no code. An
+ * editor from before it takes a goodbye only with a code and drops a page that sends one without, so a script
+ * sends that form only to an editor whose open message named the feature, and 1000 to any other.
+ */
 export type SocketUp = {
     type: "send";
     data: string | ArrayBuffer;
@@ -62,11 +69,32 @@ export type SocketUp = {
     type: "close";
     code: number;
     reason: string;
+} | {
+    type: "close";
+    code?: undefined;
+    reason?: undefined;
 };
-/** What the host sends on the socket's port: at most one open, messages, then one close. */
+/**
+ * What the host sends on the socket's port: at most one open, messages, then one close.
+ *
+ * `features` on the open message came later and may be absent: an editor from before it sends none, and a script
+ * from before it does not look at it. It names what this editor takes or says beyond the first form of these
+ * messages (`SOCKET_FEATURES`). A script takes an absent list as an empty one, and a name it does not know as
+ * nothing.
+ *
+ * `error` on the close message came later too (the feature "close-no-error"), and is only ever `false`, on a close
+ * that is not clean: there is no error to tell the page before this close, because the connection did not fail. It
+ * was open and ended with no goodbye from the server, or with none in answer to the page's in time, and a browser
+ * tells a page of that with a close event alone. Absent, it means what a close that is not clean always meant: the
+ * connection failed, and the page is told an error and then the close. So a script from before it tells an error
+ * before every close that is not clean, as it always did, and the script of now does the same when an editor from
+ * before it says only `clean`. A script takes nothing but `false` for it, and looks at it only when the close is
+ * not clean and the page was told that the socket is open.
+ */
 export type SocketDown = {
     type: "open";
     protocol: string;
+    features?: string[];
 } | {
     type: "message";
     data: string | ArrayBuffer;
@@ -75,7 +103,17 @@ export type SocketDown = {
     code: number;
     reason: string;
     clean: boolean;
+    error?: false;
 };
+/**
+ * What the editor's side takes or says beyond the first form of the socket's messages, as it tells the page's
+ * script when a socket opens. A name is added here with what it stands for, and none is ever taken away or given
+ * another meaning.
+ *   "close-no-code"   a goodbye from the page with neither code nor reason (`{ type: "close" }`) is taken.
+ *   "close-no-error"  a close that is not clean says so when there is no error to tell the page (`error: false`).
+ *                     A script need not look for this name: the close message says it itself, or does not.
+ */
+export declare const SOCKET_FEATURES: readonly string[];
 /** WebSockets open at once, over all pages of the preview. */
 export declare const MAX_SOCKETS = 32;
 /** The largest message passed either way. */

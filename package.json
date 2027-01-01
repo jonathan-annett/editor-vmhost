@@ -1,6 +1,6 @@
 {
   "name": "editor-vmhost",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Linux in a browser editor: a folder mounted in a WebAssembly kernel, a preview of its servers, and a command by which its programs ask the editor for things.",
   "license": "MIT",
   "type": "module",
@@ -90,8 +90,10 @@
     "test": "vitest run",
     "build": "tsc -p tsconfig.build.json",
     "surface": "node scripts/surface.mjs --write",
+    "preview-files": "node scripts/preview-files.mjs --write",
     "demo": "node demo/server.mjs",
     "check": "node demo/check.mjs",
+    "check:ws": "node scripts/ws-shim-check.mjs",
     "release": "node scripts/release.mjs"
   },
   "dependencies": {

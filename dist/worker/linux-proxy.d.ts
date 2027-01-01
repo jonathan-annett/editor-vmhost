@@ -47,6 +47,11 @@ export interface CacheObject {
 }
 export interface LinuxProxyEnv {
     LINUX_CACHE: CacheBucket;
+    /**
+     * Origins of pages on other sites that may use this proxy ("https://editor.example"),
+     * separated by spaces. Left out: only pages of the proxy's own site can.
+     */
+    LINUX_PROXY_ORIGINS?: string;
 }
 export declare function linuxProxy(request: Request, env: LinuxProxyEnv, ctx: {
     waitUntil(promise: Promise<unknown>): void;

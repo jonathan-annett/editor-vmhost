@@ -2,22 +2,49 @@
 //   node demo/check.mjs
 // It serves the demo itself (demo/server.mjs): no Cloudflare Worker, the package's
 // handlers called by a plain server, the editor's origin under a strict content
-// policy with exactly the additions of src/page-needs.ts. So it shows at every
-// release that the package works without a Worker, without a panel of its own,
-// and that it asks no more of the page than it says.
+// policy with exactly the additions of src/page-needs.ts, and a preview whose
+// service worker and page are the demo's own, made from the package's parts. So
+// it shows at every release that the package works without a Worker, without a
+// panel of its own, with no file of the package's on the preview's origin, and
+// that it asks no more of the page than it says.
 //   CHROME=/path/to/chrome names the browser (default /usr/bin/google-chrome).
 import assert from "node:assert/strict";
+import http from "node:http";
 import puppeteer from "puppeteer-core";
 import { serve } from "./server.mjs";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-// A small server for the machine: one page, with a script that asks it for more.
+// A small server for the machine: one page, with a script that asks it for more, and a WebSocket
+// that says each short text back.
 const SERVER = String.raw`use IO::Socket::INET; $|=1;
+# A WebSocket needs SHA-1 and base64 for its answer, and this perl has no module for either.
+sub sha1 { my $m = shift; my @h = (0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0); my $bits = length($m) * 8;
+  $m .= "\x80"; $m .= "\0" while length($m) % 64 != 56; $m .= pack("N2", 0, $bits);
+  for (my $i = 0; $i < length($m); $i += 64) { my @w = unpack("N16", substr($m, $i, 64));
+    for my $t (16..79) { my $x = $w[$t-3] ^ $w[$t-8] ^ $w[$t-14] ^ $w[$t-16]; $w[$t] = (($x << 1) | ($x >> 31)) & 0xFFFFFFFF; }
+    my ($a, $b, $c, $d, $e) = @h;
+    for my $t (0..79) {
+      my ($f, $k) = $t < 20 ? (($b & $c) | (~$b & $d), 0x5A827999) : $t < 40 ? ($b ^ $c ^ $d, 0x6ED9EBA1) : $t < 60 ? (($b & $c) | ($b & $d) | ($c & $d), 0x8F1BBCDC) : ($b ^ $c ^ $d, 0xCA62C1D6);
+      my $n = (((($a << 5) | ($a >> 27)) & 0xFFFFFFFF) + ($f & 0xFFFFFFFF) + $e + $k + $w[$t]) & 0xFFFFFFFF;
+      ($e, $d, $c, $b, $a) = ($d, $c, (($b << 30) | ($b >> 2)) & 0xFFFFFFFF, $a, $n); }
+    my @n = ($a, $b, $c, $d, $e); $h[$_] = ($h[$_] + $n[$_]) & 0xFFFFFFFF for 0..4; }
+  pack("N5", @h) }
+sub b64 { my $r = pack("u", $_[0]); $r =~ s/^.//mg; $r =~ s/\n//g; $r =~ tr|\x60 -_|AA-Za-z0-9+/|; my $p = (3 - length($_[0]) % 3) % 3; substr($r, -$p) = "=" x $p if $p; $r }
+sub frame { my ($op, $data) = @_; chr(0x80 | $op) . chr(length $data) . $data }
 my $s = IO::Socket::INET->new(LocalAddr=>'127.0.0.1', LocalPort=>8000, Listen=>8, ReuseAddr=>1) or die $!;
 print "listening\n";
 while (my $c = $s->accept) {
-  my $first = <$c>;
-  while (defined(my $l = <$c>)) { last if $l =~ /^\r?\n$/; }
+  my $first = <$c>; my $key;
+  while (defined(my $l = <$c>)) { $key = $1 if $l =~ /^Sec-WebSocket-Key:\s*(\S+)/i; last if $l =~ /^\r?\n$/; }
+  if ($first =~ m{^GET /ws} && $key) {
+    # A WebSocket that says each short text back, until the page says goodbye.
+    print $c "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " . b64(sha1($key . "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")) . "\r\n\r\n";
+    while (read($c, my $head, 2) == 2) { my ($one, $two) = unpack("C2", $head); my $len = $two & 127;
+      read($c, my $mask, 4); read($c, my $data, $len) if $len; $data //= ""; $data ^= substr($mask x ($len / 4 + 1), 0, $len);
+      if (($one & 15) == 8) { print $c frame(8, $data); last; }
+      print $c frame(1, "echo:$data"); }
+    close $c; next;
+  }
   my ($type, $out) = ('text/html', '<!doctype html><title>from linux</title><h1 id="h">served by Linux</h1><script src="/more.js"></script>');
   ($type, $out) = ('text/javascript', 'fetch("/data").then(r => r.text()).then(t => { document.body.dataset.got = t; });') if $first =~ m{^GET /more\.js};
   ($type, $out) = ('text/plain', 'data-42') if $first =~ m{^GET /data};
@@ -68,6 +95,22 @@ try {
     assert.match(await page.$eval("#status", (el) => el.textContent), /debian · booted in \d+ ms · user demo/);
   });
 
+  await step("the image and Debian's archive come from a proxy on another site, which lists this page", async () => {
+    const image = site.asked.filter((a) => a.path.startsWith("/linux/image/"));
+    assert.ok(image.length > 0, "the proxy's site was not asked for the image");
+    assert.ok(image.every((a) => a.origin === site.editor), `asked by ${[...new Set(image.map((a) => a.origin))].join(", ")}`);
+    assert.ok(image.some((a) => a.status === 206), `answered ${[...new Set(image.map((a) => a.status))].join(", ")}`);
+    // The editor's own site has no proxy here: a boot that used it would have failed.
+    assert.equal(await page.evaluate(async () => (await fetch(`/linux/image/${"v0"}/debian.erofs`)).status), 404);
+    const apt = await guest("sudo -n apt-get update 2>&1 | tail -3");
+    const deb = site.asked.filter((a) => a.path.startsWith("/linux/deb/"));
+    const paths = deb.map((a) => a.path);
+    assert.ok(paths.includes("/linux/deb/debian/dists/trixie/InRelease"), `apt asked: ${paths.join(", ") || "nothing"}\n${apt.out}`);
+    assert.ok(deb.every((a) => a.origin === site.editor));
+    const statuses = [...new Set(deb.filter((a) => a.method !== "OPTIONS").map((a) => a.status))];
+    console.log(`    ${image.length} requests for the image, ${deb.length} for Debian's archive (answered ${statuses.join(", ")}${statuses.every((x) => x === 502) ? ": this machine cannot reach deb.debian.org" : ""}), ${site.asked.filter((a) => a.method === "OPTIONS").length} of them the browser's own questions`);
+  });
+
   await step("a file made in Linux is in the folder, and the names the folder layer writes are hidden from the page's list", async () => {
     const r = await guest("echo made > /work/made.txt && chmod 600 /work/made.txt && ln -s made.txt /work/link && ls /work");
     assert.match(r.out, /made\.txt/, r.err);
@@ -100,7 +143,7 @@ try {
     assert.match((await guest("head -1 /etc/claude-code/CLAUDE.md")).out, /^# This machine$/);
   });
 
-  await step("a server in Linux is shown in the preview, on another origin, by a plain server with no Worker", async () => {
+  await step("a server in Linux is shown in the preview, on another origin, by a service worker and a page of the demo's own made from the package's parts", async () => {
     await page.evaluate(() => window.__demo.session().type("clear; perl /work/srv.pl &\n"));
     await page.waitForFunction(() => /listening$/m.test(window.__demo.session().screen()), { timeout: 20_000 });
     assert.equal((await guest("vmhost preview 8000")).code, 0);
@@ -115,7 +158,53 @@ try {
     // The page of the machine is not on the editor's origin, and cannot reach into it.
     assert.notEqual(new URL(frame.url()).origin, new URL(site.url).origin);
     assert.equal(await frame.evaluate(() => { try { return !!window.top.document; } catch { return false; } }), false, "the machine's page can reach the editor's");
+    // The worker in charge of it is the demo's own, which still does its own business beside the preview's.
+    assert.equal(await frame.evaluate(() => new URL(navigator.serviceWorker.controller.scriptURL).pathname), site.names.WORKER);
+    assert.equal(await frame.evaluate(async (at) => (await fetch(at)).text(), site.names.HELLO), site.names.HELLO_TEXT);
+  });
+
+  await step("a WebSocket of that page reaches the server in Linux, by the script the demo's worker put into the page", async () => {
+    const frame = page.frames().find((f) => f.url() === `${site.preview}/vm/8000/`);
+    // The script is the first in the page, from the demo's own address, and the page is still laid out by the standard.
+    assert.deepEqual(await frame.evaluate(() => [document.querySelector("script").getAttribute("src"), document.compatMode, WebSocket.name]), [site.names.PAGE_SCRIPT, "CSS1Compat", "WebSocket"]);
+    // At this address the browser's own WebSocket would reach the demo's server, which speaks none: an answer is the machine's.
+    const told = await frame.evaluate(() => new Promise((resolve) => {
+      const got = [];
+      const ws = new WebSocket(`ws://${location.host}/ws`);
+      ws.onopen = () => { ws.send("one"); ws.send("two \u00e9"); };
+      ws.onmessage = (e) => { got.push(e.data); if (got.length === 2) ws.close(1000, "bye"); };
+      ws.onerror = () => got.push("error");
+      ws.onclose = (e) => resolve({ got, code: e.code, reason: e.reason, clean: e.wasClean });
+      setTimeout(() => resolve({ got, timedOut: true }), 20_000);
+    }));
+    assert.deepEqual(told, { got: ["echo:one", "echo:two \u00e9"], code: 1000, reason: "bye", clean: true });
+    // A port on which nothing listens in the machine: as a browser tells a connection that failed.
+    const none = await frame.evaluate(() => new Promise((resolve) => {
+      const seen = [];
+      const ws = new WebSocket("ws://localhost:8009/");
+      ws.onopen = () => seen.push("open");
+      ws.onerror = () => seen.push("error");
+      ws.onclose = (e) => resolve([...seen, `close ${e.code} ${e.wasClean}`]);
+      setTimeout(() => resolve([...seen, "timed out"]), 20_000);
+    }));
+    assert.deepEqual(none, ["error", "close 1006 false"]);
     await page.evaluate(() => window.__demo.session().type("kill %1; clear\n"));
+  });
+
+  await step("no file of the package is on the preview's origin, and nothing of the preview on the editor's", async () => {
+    const files = Object.values(site.names).filter((name) => /\.(js|html)$/.test(name));
+    const served = site.previewAsked.filter((a) => a.status === 200).map((a) => a.path);
+    for (const name of files) assert.ok(served.includes(name), `${name} of the demo's was not served: ${served.join(", ")}`);
+    assert.deepEqual(served.filter((path) => !files.includes(path)), [], "the preview's origin served something else");
+    assert.deepEqual(site.previewAsked.filter((a) => a.path.startsWith("/vm/__")), [], "a file of the package was asked for");
+    // The network's own answer, past every worker: the package's four files are not there, nor are the demo's on the editor's origin.
+    const status = (origin, path) => new Promise((resolve, reject) => {
+      const at = new URL(origin);
+      http.get({ host: "127.0.0.1", port: at.port, path, headers: { host: at.host } }, (res) => { res.resume(); resolve(res.statusCode); }).on("error", reject);
+    });
+    for (const path of ["/vm/__sw.js", "/vm/__bridge.html", "/vm/__bridge.js", "/vm/__ws.js"]) assert.equal(await status(site.preview, path), 404, path);
+    for (const path of [...files, "/vm/8000/", "/vm/__sw.js"]) assert.equal(await status(site.editor, path), 404, `${path} on the editor's origin`);
+    assert.equal(await status(site.preview, "/demo/"), 404, "the editor's page on the preview's origin");
   });
 
   await step("Linux is suspended and resumed, with its terminal and what it had", async () => {
@@ -125,6 +214,136 @@ try {
     await page.evaluate(() => window.__demo.start());
     await page.waitForFunction(() => window.__demo.session()?.resumed === true && /⇒\s*$/.test(window.__demo.session().screen()), { timeout: 90_000 });
     assert.equal((await guest("cat ~/kept.txt /work/made.txt")).out, "before\nmade");
+  });
+
+  await step("with several terminals, each shows its text as it was written when it is selected after a resume", async () => {
+    // How far apart the letters of the terminal that is shown stand, in cells: 1 is as written. Letters drawn
+    // while their terminal was hidden are given a cell more each, and stand at nearly 2.
+    const spread = () => page.evaluate(() => {
+      const shown = [...document.querySelectorAll("#terminal .linux-tab-term")].filter((h) => !h.hidden);
+      if (shown.length !== 1) throw new Error(`${shown.length} terminals are shown`);
+      const rows = shown[0].querySelector(".xterm-rows");
+      const probe = Object.assign(document.createElement("span"), { textContent: "W".repeat(20) });
+      probe.style.cssText = "position:absolute;visibility:hidden;letter-spacing:0;white-space:pre";
+      rows.append(probe);
+      const cell = probe.getBoundingClientRect().width / 20;
+      probe.remove();
+      let worst = 0;
+      let lines = 0;
+      for (const row of rows.children) {
+        if (row.textContent.trimEnd().length < 8) continue;
+        lines++;
+        const range = document.createRange();
+        range.selectNodeContents(row);
+        worst = Math.max(worst, range.getBoundingClientRect().width / row.textContent.length / cell);
+      }
+      return { lines, worst };
+    });
+    const terminals = () => page.evaluate(() => window.__demo.session().terminals());
+    const list = async (what, mark) => {
+      await page.evaluate((line) => window.__demo.session().type(line), `clear; ls -l ${what} | head -12; echo ${mark}\n`);
+      await page.waitForFunction((m) => new RegExp(`^${m}$`, "m").test(window.__demo.session().screen()) && /⇒\s*$/.test(window.__demo.session().screen()), { timeout: 20_000 }, mark);
+    };
+    await list("/etc", "listed-one");
+    for (const [what, mark] of [["/usr", "listed-two"], ["/", "listed-three"]]) {
+      await page.evaluate(() => window.__demo.session().addTerminal());
+      await prompt();
+      await list(what, mark);
+    }
+    const before = await terminals();
+    assert.deepEqual(before.map((t) => t.active), [false, false, true]);
+    assert.ok((await spread()).worst < 1.2, "the letters stand apart before anything was suspended");
+    await page.evaluate(() => window.__demo.suspend());
+    await page.evaluate(() => window.__demo.start());
+    await page.waitForFunction(() => window.__demo.session()?.resumed === true && /⇒\s*$/.test(window.__demo.session().screen()), { timeout: 90_000 });
+    assert.deepEqual(await terminals(), before, "the terminals are not as they were");
+    // The one that was active, then each of the others, which were shown for a moment and hidden again as they were taken over.
+    for (const t of [before[2], before[0], before[1], before[2]]) {
+      await page.evaluate((id) => window.__demo.session().selectTerminal(id), t.id);
+      await sleep(400);
+      assert.match(await page.evaluate(() => window.__demo.session().screen()), new RegExp(`^listed-${["one", "two", "three"][before.indexOf(t)]}$`, "m"));
+      const seen = await spread();
+      assert.ok(seen.lines >= 8, `terminal ${t.id} shows ${seen.lines} lines`);
+      assert.ok(seen.worst < 1.2, `the letters of terminal ${t.id} stand ${seen.worst.toFixed(2)} cells apart`);
+    }
+    for (const t of before.slice(1)) await page.evaluate((id) => window.__demo.session().closeTerminal(id), t.id);
+    assert.equal((await terminals()).length, 1);
+    await prompt();
+  });
+
+  await step("a terminal is taken out of the tabs into a box of the page's own, fitted and typed into there, and put back; a suspend puts it back too", async () => {
+    const terminals = () => page.evaluate(() => window.__demo.session().terminals().map((t) => [t.id, t.active, t.apart, t.shown]));
+    // The terminals that can be seen, by where they are.
+    const seen = () => page.evaluate(() => [...document.querySelectorAll(".linux-tab-term")].filter((h) => h.getClientRects().length).map((h) => (h.closest("#apart") ? "apart" : h.closest("#terminal") ? "tabs" : "elsewhere")).sort());
+    // The size the shell of the active terminal was told, as "rows cols".
+    const size = async () => {
+      await page.evaluate(() => window.__demo.session().type("clear; stty size > /tmp/size; echo sized\n"));
+      await page.waitForFunction(() => /^sized$/m.test(window.__demo.session().screen()) && /⇒\s*$/.test(window.__demo.session().screen()), { timeout: 20_000 });
+      return (await guest("cat /tmp/size; rm /tmp/size")).out.split(" ").map(Number);
+    };
+    const [first] = (await terminals())[0];
+    const second = await page.evaluate(() => window.__demo.session().addTerminal());
+    await prompt();
+    const inTabs = await size();
+    assert.deepEqual(await seen(), ["tabs"]);
+
+    await page.evaluate((id) => window.__demo.undock(id), second);
+    assert.deepEqual(await terminals(), [[first, false, false, true], [second, true, true, true]]);
+    assert.deepEqual(await seen(), ["apart", "tabs"], "the terminal that was taken out and the tab that took its place are both to be seen");
+    // It is fitted to the box, which is smaller than the tabs' place, and its shell is told.
+    const box = await page.$eval("#apart", (el) => ({ width: el.clientWidth, height: el.clientHeight }));
+    const apart = await size();
+    assert.ok(apart[1] < inTabs[1] && apart[1] > 20, `${apart[1]} columns in a box of ${box.width}px, ${inTabs[1]} among the tabs`);
+    assert.ok(apart[0] >= 5 && apart[0] < 24, `${apart[0]} rows in a box of ${box.height}px`);
+    // The box is made wider: the terminal follows, and the one among the tabs is not touched.
+    await page.$eval("#apart", (el) => (el.style.width = "640px"));
+    await page.waitForFunction(() => true);
+    await sleep(300);
+    const wider = await size();
+    assert.ok(wider[1] > apart[1], `${wider[1]} columns after the box was made wider, ${apart[1]} before`);
+    // The other one is typed into by selecting it: both stay where they are.
+    await page.evaluate((id) => window.__demo.session().selectTerminal(id), first);
+    assert.deepEqual(await terminals(), [[first, true, false, true], [second, false, true, true]]);
+    assert.deepEqual(await seen(), ["apart", "tabs"]);
+    assert.deepEqual(await size(), inTabs, "the terminal among the tabs was given another size");
+    // A click in the one that is apart makes it the one that is typed into.
+    const at = await page.$eval("#apart", (el) => { const r = el.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; });
+    await page.mouse.click(at.x, at.y);
+    await page.waitForFunction((id) => window.__demo.session().terminals().find((t) => t.id === id).active, { timeout: 5000 }, second);
+    await page.evaluate(() => window.__demo.session().type("clear; echo typed-apart\n"));
+    await page.waitForFunction(() => /^typed-apart$/m.test(window.__demo.session().screen()), { timeout: 10_000 });
+    // It is in the box that the words are drawn.
+    await page.waitForFunction(() => /typed-apart/.test(document.querySelector("#apart .xterm-rows").textContent), { timeout: 5000 });
+    assert.equal(await page.$eval("#terminal", (el) => /typed-apart/.test(el.textContent)), false);
+
+    // Put back, it is a tab again, and the one shown.
+    await page.evaluate((id) => window.__demo.dock(id), second);
+    assert.deepEqual(await terminals(), [[first, false, false, false], [second, true, false, true]]);
+    assert.deepEqual(await seen(), ["tabs"]);
+    assert.equal(await page.$eval("#apart", (el) => el.children.length), 0);
+    assert.deepEqual(await size(), inTabs);
+
+    // The tab that is not shown can be taken out too; closing the one left among the tabs leaves the keyboard where it is.
+    await page.evaluate((id) => window.__demo.undock(id), first);
+    assert.deepEqual(await terminals(), [[first, true, true, true], [second, false, false, true]]);
+    const third = await page.evaluate(() => window.__demo.session().addTerminal());
+    await prompt();
+    await page.evaluate((id) => window.__demo.session().selectTerminal(id), first);
+    await page.evaluate((id) => window.__demo.session().closeTerminal(id), third);
+    assert.deepEqual(await terminals(), [[first, true, true, true], [second, false, false, true]]);
+    assert.deepEqual(await seen(), ["apart", "tabs"]);
+
+    // Suspended with one out: it is removed with the rest, and after a resume all are among the tabs.
+    await page.evaluate(() => window.__demo.suspend());
+    assert.equal(await page.$$eval(".linux-tab-term", (all) => all.length), 0, "a terminal was left in the page");
+    await page.evaluate(() => window.__demo.start());
+    await page.waitForFunction(() => window.__demo.session()?.resumed === true && /⇒\s*$/.test(window.__demo.session().screen()), { timeout: 90_000 });
+    const after = await terminals();
+    assert.deepEqual(after.map((t) => t.slice(1)), [[true, false, true], [false, false, false]]);
+    assert.deepEqual(await seen(), ["tabs"]);
+    await page.evaluate((id) => window.__demo.session().closeTerminal(id), after[1][0]);
+    assert.equal((await terminals()).length, 1);
+    await prompt();
   });
 
   await step("it is stopped with its disk written out, and boots again with what was installed", async () => {

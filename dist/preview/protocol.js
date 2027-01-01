@@ -31,8 +31,21 @@
 //   page -> editor:  the opening PreviewSocket (with the port), then SocketUp
 //   editor -> page:  SocketDown: open, messages, and one close at the end
 //
-// This file is the wire format, shared in spirit with public/vm/*.js (plain
-// scripts, served as they are). It imports nothing.
+// The page's script and the editor's code are not always of the same
+// version: a browser may hold an older script, and an editor's tab that was
+// open before an update shows pages that load a newer one. So these messages
+// only ever gain: what is valid stays valid and means what it meant, a field
+// that came later may be absent and then means what was done before it, and
+// the script sends a form that came later only to an editor that said it
+// takes it (`features`, on the open message).
+//
+// An editor whose preview origin has a service worker and pages of its own
+// speaks the same messages by parts: ask.ts in its worker, page.ts in the
+// pages of the box, and on the port it has to them, PreviewLink (host.ts).
+//
+// This file is the wire format, which the preview origin's own scripts
+// (bridge.ts, service-worker.ts and page.ts, and the files made from them)
+// speak too. It imports nothing.
 /** The preview origin's own files live under this path; box pages are at /vm/<port>/…. */
 export const PREVIEW_PREFIX = "/vm/";
 export const BRIDGE_PATH = "/vm/__bridge.html";
@@ -111,6 +124,15 @@ export function previewLocation(value, port) {
     }
     return value;
 }
+/**
+ * What the editor's side takes or says beyond the first form of the socket's messages, as it tells the page's
+ * script when a socket opens. A name is added here with what it stands for, and none is ever taken away or given
+ * another meaning.
+ *   "close-no-code"   a goodbye from the page with neither code nor reason (`{ type: "close" }`) is taken.
+ *   "close-no-error"  a close that is not clean says so when there is no error to tell the page (`error: false`).
+ *                     A script need not look for this name: the close message says it itself, or does not.
+ */
+export const SOCKET_FEATURES = ["close-no-code", "close-no-error"];
 /** WebSockets open at once, over all pages of the preview. */
 export const MAX_SOCKETS = 32;
 /** The largest message passed either way. */
@@ -154,6 +176,9 @@ export function checkSocketUp(x) {
         return m.data instanceof ArrayBuffer && m.data.byteLength <= MAX_SOCKET_MESSAGE ? { type: "send", data: m.data } : null;
     }
     if (m.type === "close") {
+        // With neither code nor reason: the page gave no code. A reason with no code is not a goodbye a WebSocket sends.
+        if (m.code === undefined && m.reason === undefined)
+            return { type: "close" };
         const code = m.code;
         if (typeof code !== "number" || !(code === 1000 || (Number.isInteger(code) && code >= 3000 && code <= 4999)))
             return null;

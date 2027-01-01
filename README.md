@@ -22,11 +22,15 @@ It is **not finished and not released**. Nothing here is a promise of an interfa
 | `editor-vmhost/preview/*` | Showing a server in the machine from another origin: wire format, the editor's side, a WebSocket client, pictures | no |
 | `editor-vmhost/vmhost/*` | The `vmhost` command: wire format, the editor's side, the command itself | no |
 | `editor-vmhost/worker/*` | Fetch handlers for a Cloudflare Worker: the proxy for the image and Debian's archive, the preview origin's files | no |
-| `editor-vmhost/static/vm/*` | The preview origin's own files | |
+| `editor-vmhost/static/vm/*` | The preview origin's own files, made from the modules in `src/preview/` | |
 | `editor-vmhost/notes/*` | Notes for an AI agent working inside the machine, for the editor to install | |
 
 Only `session` imports the kernel and the terminal, so an editor can take everything else
 when its page loads and `import()` the session when the user asks for Linux.
+
+Beside the package, and not part of what an editor installs: `relay/`, a relay for the
+machine's network as one Go program (`relay/README.md`). Whoever runs it lists the pages
+that may use it and the hosts it may reach; an editor is only given its address.
 
 ## What an editor has to provide
 
@@ -35,8 +39,19 @@ when its page loads and `import()` the session when the user asks for Linux.
 - Names: the account in the machine, where a suspended machine is kept. **An editor's
   names must never change once it has users**: a machine's disk has the account it was
   first booted with.
+- The proxy for the Debian image and archive (`editor-vmhost/worker/linux-proxy`, a fetch
+  handler with somewhere to keep files): on the editor's own site, or, for an editor with
+  no server of its own, on any site that can run it. There its operator lists the editor's
+  origin (`LINUX_PROXY_ORIGINS`), and the editor gives the session that site's address
+  (`proxy`). The demo does it this way.
 - For the preview: a second origin, so that pages from the machine never run on the
-  editor's own.
+  editor's own. An editor that gives the preview an origin to itself serves the four files
+  of `static/vm/` there and uses `PreviewHost`. An editor whose preview origin already has
+  a service worker and pages of its own serves none of them: its worker calls the parts in
+  `src/preview/` (`ask.ts`), it puts the page script (`page.ts`) into the machine's pages
+  itself, and the editor's side is given the frame or the port it has (`PreviewHost` with
+  a `frame`, or `PreviewLink`). The demo does it this way (`demo/preview/`). The parts are
+  not yet among the package's imports.
 - A page that allows what `src/page-needs.ts` lists (see "The surface").
 
 ## The surface
