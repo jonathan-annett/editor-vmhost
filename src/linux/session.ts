@@ -263,10 +263,24 @@ export interface LinuxSession {
    * that element whenever its size changes, and is the active one when it is typed into. Another of the tabs
    * is shown in its place, if there is one. A terminal that is out already is moved. When Linux stops or is
    * suspended it is removed like any other: after a resume every terminal is among the tabs again.
+   *
+   * `into` may be in another window of the same site, one the editor opened. A terminal cannot follow into
+   * another window's page, so one is made anew there for the same shell and filled with what was written to
+   * the first (the last of it, within a bound): what was selected, and what scrolled out of that bound, is
+   * not kept. That page needs the terminal's styles: the editor copies its style sheets there. When such a
+   * window is closed its page is gone with all that is in it, so the editor docks the terminal before that
+   * (at that window's `pagehide`), or moves it elsewhere.
    */
   undockTerminal(id: number, into: HTMLElement): void;
   /** Puts a terminal that was taken out back among the tabs, and selects it. */
   dockTerminal(id: number): void;
+  /**
+   * Makes `into` the place of the tabs, in place of the element Linux was started in: the terminals that
+   * are tabs are moved there, and a terminal opened later is made there. It may be in another window of the
+   * same site, as for `undockTerminal`, and with the same care when that window is closed: the editor moves
+   * the tabs back, or elsewhere, first. Terminals that are apart stay where they are.
+   */
+  moveTabs(into: HTMLElement): void;
   /** Ends the terminal's shell and removes it. The last one cannot be closed. */
   closeTerminal(id: number): void;
   /** What the terminal shows now, scrollback included (for tests). */
@@ -338,16 +352,30 @@ async function resume(info: SuspendedInfo, bytes: Uint8Array, mountAt: string, f
 /** One terminal of the session: an xterm and the shell on it. */
 interface Tab {
   readonly id: number;
-  readonly el: HTMLElement;
-  readonly term: Terminal;
-  readonly fitAddon: FitAddon;
+  /** The terminal, its element and its fitting: other ones when it was made anew in another window's page. */
+  el: HTMLElement;
+  term: Terminal;
+  fitAddon: FitAddon;
   shell: Awaited<ReturnType<WorkerKernel["spawn"]>> | undefined;
   /** What the program in it calls itself (the window title it set), if it did. */
   title: string;
   closed: boolean;
   /** Taken out of the tabs: it is in an element of the editor's, and shown whichever tab is selected. */
   apart: boolean;
+  /** What was written to it, the newest last, within KEPT_CHARS: a terminal made anew is filled with it. */
+  kept: (string | Uint8Array)[];
+  keptSize: number;
+  /** Set while it is being filled with what was kept: what the terminal answers to that is not the user's typing. */
+  filling: object | null;
+  /** Watches its size while it is apart, from the window it is in. */
+  watch: ResizeObserver | null;
 }
+
+/** How much of what was written to a terminal is kept, to fill one made anew in another window's page. */
+const KEPT_CHARS = 1 << 20;
+
+/** The window an element is in: not always this one. */
+const windowOf = (element: Element) => (element.ownerDocument.defaultView ?? window) as Window & typeof globalThis;
 
 const MAC = /Mac|iPhone|iPad/.test(navigator.platform);
 
@@ -370,23 +398,26 @@ export async function startLinux(el: HTMLElement, dir: FileSystemDirectoryHandle
   let nextId = 1;
   /** Something was typed into a terminal: there may be work in it that a reload would end. */
   let used = false;
-  const sizes = new ResizeObserver(() => fit());
+  /** Where the terminals that are tabs are: the element Linux was started in, until the editor moves them. */
+  let home = el;
+  let sizes = new (windowOf(home).ResizeObserver)(() => fit());
 
-  async function copyText(text: string): Promise<boolean> {
+  /** Copies `text` by the clipboard of the window `from` is in: a browser lets only the window that is used write it. */
+  async function copyText(text: string, from?: Tab): Promise<boolean> {
     if (!text) return false;
     try {
-      await navigator.clipboard.writeText(text);
+      await (from ? windowOf(from.el) : window).navigator.clipboard.writeText(text);
       return true;
     } catch (err) {
       console.warn(`${label}: the browser did not allow copying`, err);
       return false;
     }
   }
-  const copy = () => copyText(active?.term.getSelection() ?? "");
+  const copy = () => copyText(active?.term.getSelection() ?? "", active);
   async function paste(): Promise<boolean> {
     const tab = active;
     try {
-      const text = await navigator.clipboard.readText();
+      const text = await (tab ? windowOf(tab.el) : window).navigator.clipboard.readText();
       if (text && tab && !tab.closed) tab.term.paste(text);
       tab?.term.focus();
       return true;
@@ -396,21 +427,35 @@ export async function startLinux(el: HTMLElement, dir: FileSystemDirectoryHandle
     }
   }
 
-  /** A terminal in `el`, not yet with a shell. Hidden until it is selected. */
-  function makeTab(): Tab {
-    const host = document.createElement("div");
+  /** Writes to a terminal, and keeps what was written, within a bound, for a terminal made anew in its place. */
+  function write(tab: Tab, data: string | Uint8Array): void {
+    if (tab.closed) return;
+    tab.kept.push(data);
+    tab.keptSize += data.length;
+    while (tab.keptSize > KEPT_CHARS && tab.kept.length > 1) tab.keptSize -= tab.kept.shift()!.length;
+    tab.term.write(data);
+  }
+
+  /**
+   * Gives `tab` a terminal in `parent`, in whatever window's page that is: the element is made in that page,
+   * and the terminal opened in it is that window's from the start.
+   */
+  function terminalIn(tab: Tab, parent: HTMLElement, hidden: boolean, size?: { cols: number; rows: number }): void {
+    const host = parent.ownerDocument.createElement("div");
     host.className = "linux-tab-term";
-    host.hidden = true;
-    el.append(host);
+    host.hidden = hidden;
+    parent.append(host);
     // A program that takes the mouse for itself (Claude Code, vim) leaves nothing to select with: Option+drag (Shift+drag off a Mac) selects anyway.
-    const term = new Terminal({ fontSize: 13, cursorBlink: true, macOptionClickForcesSelection: true, theme: { background: "#101114" } });
+    const term = new Terminal({ fontSize: 13, cursorBlink: true, macOptionClickForcesSelection: true, theme: { background: "#101114" }, ...size });
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
     term.open(host);
-    const tab: Tab = { id: nextId++, el: host, term, fitAddon, shell: undefined, title: "", closed: false, apart: false };
+    tab.el = host;
+    tab.term = term;
+    tab.fitAddon = fitAddon;
     // With more than one terminal to be seen, the one the user types into is the one that is meant.
     term.textarea?.addEventListener("focus", () => {
-      if (tab.closed || active === tab) return;
+      if (tab.closed || tab.term !== term || active === tab) return;
       active = tab;
       opts.onTerminals?.();
     });
@@ -419,7 +464,7 @@ export async function startLinux(el: HTMLElement, dir: FileSystemDirectoryHandle
       const what = clipboardKey(e, MAC, term.hasSelection());
       if (what === "copy") {
         e.preventDefault(); // also keeps Ctrl+Shift+C from opening the browser's inspector
-        void copyText(term.getSelection());
+        void copyText(term.getSelection(), tab);
         if (!MAC) term.clearSelection(); // so that the next Ctrl+C interrupts
       }
       // "paste": leaving the key alone lets the browser paste, which xterm takes from its paste event.
@@ -427,8 +472,9 @@ export async function startLinux(el: HTMLElement, dir: FileSystemDirectoryHandle
     });
     // The guest may write the clipboard and never read it (./clipboard).
     term.parser.registerOscHandler(52, (data) => {
-      const text = osc52Text(data);
-      if (text) void copyText(text);
+      // What is written again to fill a terminal made anew was copied when it was first written.
+      const text = tab.filling ? "" : osc52Text(data);
+      if (text) void copyText(text, tab);
       return true;
     });
     term.onTitleChange((title) => {
@@ -436,11 +482,50 @@ export async function startLinux(el: HTMLElement, dir: FileSystemDirectoryHandle
       opts.onTerminals?.();
     });
     term.onData((text) => {
+      // A terminal answers some of what is written to it (where its cursor is, what it is): while it is filled
+      // with what was written before, those answers were given long ago, and are not sent again.
+      if (tab.filling || tab.term !== term) return;
       used = true;
       void tab.shell?.write(text);
     });
+  }
+
+  /** A terminal among the tabs, not yet with a shell. Hidden until it is selected. */
+  function makeTab(): Tab {
+    const tab = { id: nextId++, shell: undefined, title: "", closed: false, apart: false, kept: [], keptSize: 0, filling: null, watch: null } as unknown as Tab;
+    terminalIn(tab, home, true);
     tabs.push(tab);
     return tab;
+  }
+
+  /**
+   * Puts a terminal into `parent`. In the same page its element is moved. Into another window's page nothing
+   * of it can be moved: a terminal is made anew there, of the size the old one had, for the same shell, and
+   * filled with what was written to the old one, which is then taken away.
+   */
+  function rehome(tab: Tab, parent: HTMLElement): void {
+    if (parent.ownerDocument === tab.el.ownerDocument) {
+      if (tab.el.parentElement !== parent) parent.append(tab.el);
+      return;
+    }
+    const old = { el: tab.el, term: tab.term };
+    terminalIn(tab, parent, old.el.hidden === true, { cols: old.term.cols, rows: old.term.rows });
+    const fill = {};
+    let left = tab.kept.length;
+    tab.filling = left ? fill : null;
+    const filled = () => {
+      if (--left === 0 && tab.filling === fill) tab.filling = null;
+    };
+    for (const data of tab.kept) tab.term.write(data, filled);
+    old.term.dispose();
+    old.el.remove();
+  }
+
+  /** Watches the size of a terminal that is apart, with the window it is in: another window's does not tell. */
+  function watch(tab: Tab): void {
+    tab.watch?.disconnect();
+    tab.watch = tab.apart ? new (windowOf(tab.el).ResizeObserver)(() => fit()) : null;
+    tab.watch?.observe(tab.el);
   }
 
   /** Whether an element can be seen at all: one that is hidden, or in something hidden, has no size to fit to. */
@@ -464,7 +549,7 @@ export async function startLinux(el: HTMLElement, dir: FileSystemDirectoryHandle
     if (tab.closed) return;
     if (!tab.apart) show(tab);
     active = tab;
-    for (const text of kernelBacklog.splice(0)) tab.term.write(text);
+    for (const text of kernelBacklog.splice(0)) write(tab, text);
     fit();
     redraw(tab);
     tab.term.focus();
@@ -476,12 +561,11 @@ export async function startLinux(el: HTMLElement, dir: FileSystemDirectoryHandle
 
   function undock(tab: Tab, into: HTMLElement): void {
     if (tab.closed) return;
-    if (into.ownerDocument !== el.ownerDocument) throw new Error("A terminal stays in the page it was made in.");
     const at = tabs.indexOf(tab);
     tab.apart = true;
+    rehome(tab, into);
     tab.el.hidden = false;
-    into.append(tab.el);
-    sizes.observe(tab.el);
+    watch(tab);
     if (docked === tab) {
       docked = undefined;
       const next = tabNear(at);
@@ -495,10 +579,23 @@ export async function startLinux(el: HTMLElement, dir: FileSystemDirectoryHandle
 
   function dock(tab: Tab): void {
     if (tab.closed || !tab.apart) return;
-    sizes.unobserve(tab.el);
     tab.apart = false;
-    el.append(tab.el);
+    watch(tab);
+    rehome(tab, home);
     select(tab);
+  }
+
+  function moveTabs(into: HTMLElement): void {
+    if (stopped || into === home) return;
+    home = into;
+    sizes.disconnect();
+    sizes = new (windowOf(home).ResizeObserver)(() => fit());
+    sizes.observe(home);
+    for (const tab of tabs) if (!tab.apart) rehome(tab, home);
+    fit();
+    if (docked) redraw(docked);
+    if (active && !active.apart) active.term.focus();
+    opts.onTerminals?.();
   }
 
   function dropTab(tab: Tab): void {
@@ -511,7 +608,7 @@ export async function startLinux(el: HTMLElement, dir: FileSystemDirectoryHandle
     } catch {
       // ended already
     }
-    sizes.unobserve(tab.el);
+    tab.watch?.disconnect();
     tab.term.dispose();
     tab.el.remove();
     if (docked === tab) {
@@ -563,6 +660,7 @@ export async function startLinux(el: HTMLElement, dir: FileSystemDirectoryHandle
       } finally {
         for (const tab of [...tabs]) {
           tab.closed = true;
+          tab.watch?.disconnect();
           tab.term.dispose();
           tab.el.remove();
         }
@@ -607,9 +705,9 @@ export async function startLinux(el: HTMLElement, dir: FileSystemDirectoryHandle
       onKernelLine: (line, info) => {
         const term = active?.term;
         if (opts.kernelLog) {
-          if (term) term.write(info.raw);
+          if (term) write(active!, info.raw);
           else kernelBacklog.push(info.raw); // the boot log, before there is a terminal: shown in the first
-        } else if (term && info.important) term.write(`\x1b[2m${line}\x1b[0m\r\n`);
+        } else if (term && info.important) write(active!, `\x1b[2m${line}\x1b[0m\r\n`);
         else console.debug(`${label}: ${line}`);
       },
     });
@@ -662,20 +760,20 @@ export async function startLinux(el: HTMLElement, dir: FileSystemDirectoryHandle
     }
     stopListening = mounted.onChange(opts.onChange);
 
-    sizes.observe(el);
+    sizes.observe(home);
     /** Shows what the shell on the tab's terminal writes. When it ends (`exit`), the tab closes; the last tab gets a new shell instead. */
     const wire = (tab: Tab, sh: NonNullable<Tab["shell"]>): void => {
       const started = performance.now();
       tab.shell = sh;
-      void sh.output.pipeTo(new WritableStream({ write: (bytes) => void (tab.closed || tab.term.write(bytes)) })).catch(() => {});
+      void sh.output.pipeTo(new WritableStream({ write: (bytes) => write(tab, bytes) })).catch(() => {});
       void sh.ended.then(() => {
         if (stopped || suspending || tab.closed || tab.shell !== sh) return;
         if (tabs.length > 1) return dropTab(tab);
-        if (performance.now() - started < SHELL_MIN_MS) tab.term.write("\r\n\x1b[2mThe shell ended as soon as it started. Restart Linux to try again.\x1b[0m\r\n");
+        if (performance.now() - started < SHELL_MIN_MS) write(tab, "\r\n\x1b[2mThe shell ended as soon as it started. Restart Linux to try again.\x1b[0m\r\n");
         else {
           // Without a word, the prompt that follows looks as if `exit` had done nothing.
-          tab.term.write("\x1b[2mThat was the last terminal, so here is a new shell. Hide closes the panel and leaves Linux running.\x1b[0m\r\n");
-          void startShell(tab).catch((err) => tab.term.write(`\r\n\x1b[2mCould not start a shell: ${(err as Error).message}\x1b[0m\r\n`));
+          write(tab, "\x1b[2mThat was the last terminal, so here is a new shell. Hide closes the panel and leaves Linux running.\x1b[0m\r\n");
+          void startShell(tab).catch((err) => write(tab, `\r\n\x1b[2mCould not start a shell: ${(err as Error).message}\x1b[0m\r\n`));
         }
       });
     };
@@ -794,6 +892,7 @@ export async function startLinux(el: HTMLElement, dir: FileSystemDirectoryHandle
         const tab = byId(id);
         if (tab) dock(tab);
       },
+      moveTabs,
       closeTerminal: (id) => {
         const tab = byId(id);
         if (tab && tabs.length > 1) dropTab(tab);

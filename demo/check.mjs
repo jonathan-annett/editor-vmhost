@@ -346,6 +346,111 @@ try {
     await prompt();
   });
 
+  await step("a terminal is put into another window of the browser: made anew there with what it showed, fitted and typed into; the window closed, it is a tab again", async () => {
+    const terminals = () => page.evaluate(() => window.__demo.session().terminals().map((t) => [t.id, t.active, t.apart, t.shown]));
+    const opened = (act) => Promise.all([new Promise((r) => page.once("popup", r)), act()]).then(([popup]) => popup);
+    // What a window's terminals have drawn, line by line, and how many terminals are in it and can be seen.
+    const drawn = (win) => win.evaluate(() => [...document.querySelectorAll(".linux-tab-term")].filter((h) => h.getClientRects().length).flatMap((h) => [...h.querySelectorAll(".xterm-rows > div")].map((d) => d.textContent.trimEnd())).join("\n"));
+    const hosts = (win, within) => win.evaluate((sel) => { const all = [...document.querySelectorAll(`${sel} .linux-tab-term`)]; return [all.length, all.filter((h) => h.getClientRects().length).length]; }, within);
+    const size = async () => {
+      await page.evaluate(() => window.__demo.session().type("clear; stty size > /tmp/size; echo sized\n"));
+      await page.waitForFunction(() => /^sized$/m.test(window.__demo.session().screen()) && /⇒\s*$/.test(window.__demo.session().screen()), { timeout: 20_000 });
+      return (await guest("cat /tmp/size; rm /tmp/size")).out.split(" ").map(Number);
+    };
+    const shows = (win, re) => win.waitForFunction((r) => [...document.querySelectorAll(".linux-tab-term")].some((h) => h.getClientRects().length && new RegExp(r, "m").test([...h.querySelectorAll(".xterm-rows > div")].map((d) => d.textContent.trimEnd()).join("\n"))), { timeout: 10_000 }, re.source);
+    const errors0 = errors.length;
+
+    const [first] = (await terminals())[0];
+    const second = await page.evaluate(() => window.__demo.session().addTerminal());
+    await prompt();
+    await page.evaluate(() => window.__demo.session().type("clear; export WHERE=second; echo before-the-move\n"));
+    await page.waitForFunction(() => /^before-the-move$/m.test(window.__demo.session().screen()), { timeout: 10_000 });
+
+    // Into a window of its own. Nothing of a terminal can be moved to another window's page: it is made anew
+    // there, and shows what the first one showed.
+    const own = await opened(() => page.evaluate((id) => window.__demo.toWindow(id), second));
+    const ownErrors = [];
+    own.on("pageerror", (e) => ownErrors.push(e.message));
+    await shows(own, /^before-the-move$/);
+    assert.deepEqual(await terminals(), [[first, false, false, true], [second, true, true, true]]);
+    assert.deepEqual(await hosts(own, "#place"), [1, 1]);
+    assert.deepEqual(await hosts(page, "#terminal"), [1, 1], "the tab that took its place is not the one shown here");
+    // It is fitted to that window, and follows when the window changes its size: only that window can tell.
+    await own.setViewport({ width: 640, height: 320 });
+    await sleep(400);
+    const small = await size();
+    await own.setViewport({ width: 960, height: 560 });
+    await sleep(400);
+    const large = await size();
+    assert.ok(small[1] > 40 && large[0] > small[0] && large[1] > small[1], `${large} in the larger window, ${small} in the smaller`);
+    // It is typed into there, and it is the same shell: the keys go to it, and it is the active one.
+    await own.bringToFront();
+    await own.mouse.click(200, 100);
+    await own.keyboard.type("echo typed-in-$WHERE-window\n");
+    await shows(own, /^typed-in-second-window$/);
+    assert.match(await page.evaluate(() => window.__demo.session().screen()), /^typed-in-second-window$/m);
+    assert.equal(/typed-in-second-window/.test(await drawn(page)), false, "it was drawn in the editor's page too");
+    // What a terminal answers of itself was answered when it was first written: filling the new one types nothing.
+    assert.doesNotMatch(await page.evaluate(() => window.__demo.session().screen()), /\x1b|\[\?|;\d+R/);
+    // The window is closed by the user: its terminal is a tab again, in the page, with what it showed.
+    await own.close();
+    await page.waitForFunction((id) => window.__demo.session().terminals().find((t) => t.id === id).apart === false, { timeout: 10_000 }, second);
+    assert.deepEqual(await terminals(), [[first, false, false, false], [second, true, false, true]]);
+    assert.deepEqual(await hosts(page, "#terminal"), [2, 1]);
+    await shows(page, /^typed-in-second-window$/);
+    await page.bringToFront();
+    await page.evaluate(() => window.__demo.session().type("echo back-in-$WHERE\n"));
+    await shows(page, /^back-in-second$/);
+
+    // All the tabs in a window of theirs: the two that are there, and one opened afterwards, which is made there.
+    const all = await opened(() => page.evaluate(() => window.__demo.tabsToWindow()));
+    await shows(all, /^back-in-second$/);
+    assert.deepEqual(await hosts(all, "#place"), [2, 1]);
+    assert.deepEqual(await hosts(page, "#terminal"), [0, 0]);
+    const third = await page.evaluate(() => window.__demo.session().addTerminal());
+    await prompt();
+    assert.deepEqual(await hosts(all, "#place"), [3, 1]);
+    assert.deepEqual(await hosts(page, "#terminal"), [0, 0], "a terminal opened afterwards was made in the editor's page");
+    await page.evaluate(() => window.__demo.session().type("clear; echo made-in-the-window\n"));
+    await shows(all, /^made-in-the-window$/);
+    await all.setViewport({ width: 700, height: 300 });
+    await sleep(400);
+    const inWindow = await size();
+    assert.ok(inWindow[0] < 24 && inWindow[1] > 60, `${inWindow} in a window of 700 by 300`);
+    // Another tab is selected: it is the one shown there.
+    await page.evaluate((id) => window.__demo.session().selectTerminal(id), first);
+    await sleep(300);
+    assert.deepEqual(await hosts(all, "#place"), [3, 1]);
+    assert.equal(/made-in-the-window/.test(await drawn(all)), false);
+    // Back in the page, each with what it showed.
+    await page.evaluate(() => window.__demo.tabsBack());
+    assert.deepEqual(await hosts(page, "#terminal"), [3, 1]);
+    await page.evaluate((id) => window.__demo.session().selectTerminal(id), third);
+    await shows(page, /^sized$/); // the last thing written there, when its size was asked
+    await page.evaluate((id) => window.__demo.session().selectTerminal(id), second);
+    await shows(page, /^back-in-second$/);
+
+    // Suspended with the tabs in their window and one terminal in another: nothing is left in either, and
+    // after the resume the tabs are where they are started, in the page.
+    const again = await opened(() => page.evaluate(() => window.__demo.tabsToWindow()));
+    const apart = await opened(() => page.evaluate((id) => window.__demo.toWindow(id), third));
+    await shows(apart, /^sized$/);
+    assert.deepEqual([await hosts(again, "#place"), await hosts(apart, "#place")], [[2, 1], [1, 1]]);
+    await page.evaluate(() => window.__demo.suspend());
+    assert.deepEqual([await hosts(again, "#place"), await hosts(apart, "#place"), await hosts(page, "body")], [[0, 0], [0, 0], [0, 0]], "a terminal was left in a window");
+    await page.evaluate(() => window.__demo.closeWindows());
+    await page.evaluate(() => window.__demo.start());
+    await page.waitForFunction(() => window.__demo.session()?.resumed === true && /⇒\s*$/.test(window.__demo.session().screen()), { timeout: 90_000 });
+    const after = await terminals();
+    assert.deepEqual(after.map((t) => t.slice(2)), [[false, false], [false, false], [false, true]].map((x, n) => [x[0], after[n][3]]));
+    assert.deepEqual(await hosts(page, "#terminal"), [3, 1]);
+    for (const t of after.slice(1)) await page.evaluate((id) => window.__demo.session().closeTerminal(id), t[0]);
+    assert.equal((await terminals()).length, 1);
+    await prompt();
+    assert.deepEqual(ownErrors, []);
+    assert.deepEqual(errors.slice(errors0), []);
+  });
+
   await step("it is stopped with its disk written out, and boots again with what was installed", async () => {
     await guest("echo on-the-disk > ~/disk.txt");
     await page.evaluate(() => window.__demo.stop());
