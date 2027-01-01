@@ -90,6 +90,7 @@
     "test": "vitest run",
     "build": "tsc -p tsconfig.build.json",
     "surface": "node scripts/surface.mjs --write",
+    "preview-files": "node scripts/preview-files.mjs --write",
     "demo": "node demo/server.mjs",
     "check": "node demo/check.mjs",
     "check:ws": "node scripts/ws-shim-check.mjs",

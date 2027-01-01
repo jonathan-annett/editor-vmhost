@@ -1,9 +1,10 @@
 // The script of a page of the box in its two forms, and a page to put it in:
 // for the proof of the page's WebSocket (docs/ws-shim-proof.md).
 //
-// Until static/vm/__ws.js is made from src/preview/page.ts there are two
-// copies, so everything is asked of both: of the module, and of the file as
-// it is served, run with the same stand-ins for its globals.
+// static/vm/__ws.js is made from src/preview/page.ts (scripts/preview-files.mjs).
+// Everything is asked of both: of the module, and of the file as it is
+// served, run with the same stand-ins for its globals, which is the check
+// that what was made is the module.
 import { readFileSync } from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
