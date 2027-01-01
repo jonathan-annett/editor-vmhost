@@ -85,9 +85,26 @@ const actions: Partial<VmHostActions> = {
   status: async () => [`folder: ${FOLDER}`, `mounted: ${MOUNT}`, `files: ${(await list()).length}`],
 };
 
-async function previewOrigin(): Promise<string | null> {
-  const res = await fetch("/linux/preview.json");
-  return res.ok ? ((await res.json()) as { origin: string | null }).origin : null;
+/** What the demo's server says of its sites: the proxy's, and the preview's with the demo's own page there. */
+interface Sites {
+  proxy: string;
+  preview: { origin: string; bridge: string };
+}
+const sites = async () => (await (await fetch("/demo/config.json")).json()) as Sites;
+
+/**
+ * The frame of the preview. The demo's preview has a service worker and a
+ * page of its own (demo/preview/), so the frame is the demo's too, and the
+ * package is given it. It is on another origin, so scripts and that
+ * origin's storage are safe to allow; it may not navigate this page away.
+ */
+function previewFrame(at: Sites["preview"]): HTMLIFrameElement {
+  const frame = document.createElement("iframe");
+  frame.title = "Preview of a server in Linux";
+  frame.setAttribute("sandbox", "allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-downloads");
+  frame.referrerPolicy = "no-referrer";
+  frame.src = new URL(at.bridge, at.origin).href;
+  return frame;
 }
 
 function showPreview(port: number, path = "/"): void {
@@ -100,6 +117,7 @@ async function start(): Promise<void> {
   if (session) return;
   status("starting…");
   const dir = await openFolder();
+  const at = await sites();
   // The kernel and the terminal are loaded here, when Linux is asked for, and not with the page.
   const { startLinux } = await import("../src/linux/session");
   session = await startLinux($("terminal"), dir, {
@@ -109,7 +127,7 @@ async function start(): Promise<void> {
     agentNotes: notes,
     label: "demo: linux",
     // The proxy is a site of its own here, as for an editor that has no server to put it on.
-    proxy: ((await (await fetch("/demo/config.json")).json()) as { proxy: string }).proxy,
+    proxy: at.proxy,
     resume: true,
     relay: null,
     onChange: (change) => {
@@ -123,8 +141,7 @@ async function start(): Promise<void> {
   });
   const listener = session.listen(VMHOST_PORT);
   if (listener) stopVmHost = serveVmHost(listener, actions);
-  const origin = await previewOrigin();
-  if (origin) preview ??= new PreviewHost({ origin, fetch: () => (session ? (url, init) => session!.fetch(url, init) : null), connect: () => (session ? (port) => session!.connect(port) : null) });
+  preview ??= new PreviewHost({ origin: at.preview.origin, frame: previewFrame(at.preview), fetch: () => (session ? (url, init) => session!.fetch(url, init) : null), connect: () => (session ? (port) => session!.connect(port) : null) });
   for (const id of ["suspend", "stop", "show"]) $<HTMLButtonElement>(id).disabled = false;
   status(`${session.system} · ${session.resumed ? "resumed" : `booted in ${Math.round(session.bootMs)} ms`} · user ${session.user}`);
 }
