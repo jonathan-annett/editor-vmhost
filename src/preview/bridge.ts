@@ -52,9 +52,11 @@ export type BridgeWindow = Pick<Window, "addEventListener" | "postMessage" | "na
 /**
  * Runs the bridge page in `win`: `note` is where it says how it stands, and
  * `view` the frame it shows the box's pages in. It settles when the bridge
- * is ready, or has said why it is not.
+ * is ready, or has said why it is not. `worker` is the address of the
+ * service worker it registers for the whole origin: the preview's own, or
+ * that of an editor whose preview has one of its own.
  */
-export function runBridge(win: BridgeWindow, note: HTMLElement, view: HTMLIFrameElement): Promise<void> {
+export function runBridge(win: BridgeWindow, note: HTMLElement, view: HTMLIFrameElement, worker: string = WORKER_PATH): Promise<void> {
   let host: MessagePort | null = null;
 
   function say(text: string): void {
@@ -67,7 +69,7 @@ export function runBridge(win: BridgeWindow, note: HTMLElement, view: HTMLIFrame
     if (win.parent === win) return say("This page is the editor's preview. It shows nothing by itself.");
     if (!("serviceWorker" in win.navigator)) return say("This browser cannot show previews (no service workers here).");
     const workers = win.navigator.serviceWorker;
-    await workers.register(WORKER_PATH, { scope: "/" });
+    await workers.register(worker, { scope: "/" });
     await workers.ready;
 
     // Requests from the service worker go to the editor, each with the port its answer comes back on.

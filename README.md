@@ -45,7 +45,13 @@ that may use it and the hosts it may reach; an editor is only given its address.
   origin (`LINUX_PROXY_ORIGINS`), and the editor gives the session that site's address
   (`proxy`). The demo does it this way.
 - For the preview: a second origin, so that pages from the machine never run on the
-  editor's own.
+  editor's own. An editor that gives the preview an origin to itself serves the four files
+  of `static/vm/` there and uses `PreviewHost`. An editor whose preview origin already has
+  a service worker and pages of its own serves none of them: its worker calls the parts in
+  `src/preview/` (`ask.ts`), it puts the page script (`page.ts`) into the machine's pages
+  itself, and the editor's side is given the frame or the port it has (`PreviewHost` with
+  a `frame`, or `PreviewLink`). The demo does it this way (`demo/preview/`). The parts are
+  not yet among the package's imports.
 - A page that allows what `src/page-needs.ts` lists (see "The surface").
 
 ## The surface

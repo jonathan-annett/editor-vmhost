@@ -39,8 +39,13 @@
 // the script sends a form that came later only to an editor that said it
 // takes it (`features`, on the open message).
 //
-// This file is the wire format, shared in spirit with public/vm/*.js (plain
-// scripts, served as they are). It imports nothing.
+// An editor whose preview origin has a service worker and pages of its own
+// speaks the same messages by parts: ask.ts in its worker, page.ts in the
+// pages of the box, and on the port it has to them, PreviewLink (host.ts).
+//
+// This file is the wire format, which the preview origin's own scripts
+// (bridge.ts, service-worker.ts and page.ts, and the files made from them)
+// speak too. It imports nothing.
 
 /** The preview origin's own files live under this path; box pages are at /vm/<port>/…. */
 export const PREVIEW_PREFIX = "/vm/";

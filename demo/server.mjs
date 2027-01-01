@@ -3,7 +3,9 @@
 //   node demo/server.mjs [--port 4300] [--policy strict|none]
 //
 //   http://localhost:<port>/demo/           the page ("the editor's origin")
-//   http://preview.localhost:<port>/vm/…    the preview's origin: its own files, and nothing else
+//   http://preview.localhost:<port>/…       the preview's origin: the demo's own service worker and page
+//                                           there (demo/preview/), made from the package's parts, and
+//                                           no file of the package's (static/vm/) at all
 //   http://files.localhost:<port>/linux/…   the proxy, a site of its own that lists the editor's origin,
 //                                           kept in a folder on disk in place of a bucket
 //
@@ -18,7 +20,7 @@ import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
-import { createServer as createVite } from "vite";
+import { build, createServer as createVite } from "vite";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const arg = (name, fallback) => {
@@ -99,6 +101,19 @@ async function send(res, response) {
   await pipeline(Readable.fromWeb(response.body), res).catch(() => {});
 }
 
+/** A script of the demo's for its preview origin, and what it imports of the package, as one plain script. */
+async function script(entry) {
+  const made = await build({
+    configFile: false,
+    envFile: false,
+    publicDir: false,
+    root,
+    logLevel: "error",
+    build: { write: false, minify: false, target: "esnext", lib: { entry: join(root, entry), formats: ["iife"], name: "demo", fileName: "out" } },
+  });
+  return (Array.isArray(made) ? made[0] : made).output[0].code;
+}
+
 export async function serve() {
   const vite = await createVite({ root, configFile: false, appType: "mpa", logLevel: "warn", server: { middlewareMode: true, hmr: false, ws: false, watch: null } });
   const worker = async (name) => vite.ssrLoadModule(`/src/worker/${name}.ts`);
@@ -110,21 +125,22 @@ export async function serve() {
   }
   const header = Object.entries(policy).map(([k, v]) => `${k} ${v}`).join("; ");
   const bucket = diskBucket(join(root, ".demo-cache"));
-  const env = {
-    LINUX_PREVIEW_ORIGIN: PREVIEW,
-    LINUX_PREVIEW_PARENTS: EDITOR,
-    LINUX_CACHE: bucket,
-    LINUX_PROXY_ORIGINS: EDITOR,
-    // The preview origin's own files are the package's static ones.
-    ASSETS: { fetch: async (request) => {
-      const name = new URL(request.url).pathname.replace(/^\/vm\//, "");
-      if (!/^__[a-z]+\.(js|html)$/.test(name)) return new Response("Not found", { status: 404 });
-      const s = await stat(join(root, "static/vm", name)).catch(() => null);
-      return s ? new Response(Readable.toWeb(createReadStream(join(root, "static/vm", name)))) : new Response("Not found", { status: 404 });
-    } },
+  const env = { LINUX_CACHE: bucket, LINUX_PROXY_ORIGINS: EDITOR };
+  // The preview origin's files are the demo's own: its worker, its page and that page's script, and the
+  // script for the box's pages, each made here from the demo's source and the parts of the package it imports.
+  const names = await vite.ssrLoadModule("/demo/preview/site.ts");
+  const js = "text/javascript; charset=utf-8";
+  const previewFiles = {
+    [names.WORKER]: { type: js, body: await script("demo/preview/worker.ts"), more: { "service-worker-allowed": "/" } },
+    // The page may be framed by the editor and by no other: its parent is then the editor.
+    [names.BRIDGE]: { type: "text/html; charset=utf-8", body: names.BRIDGE_PAGE, more: { "content-security-policy": `frame-ancestors ${EDITOR}` } },
+    [names.BRIDGE_SCRIPT]: { type: js, body: await script("demo/preview/bridge.ts"), more: {} },
+    [names.PAGE_SCRIPT]: { type: js, body: await script("demo/preview/page.ts"), more: {} },
   };
   /** What the proxy's site was asked, for the check. */
   const asked = [];
+  /** What the preview's site was asked, and how it answered, for the check. */
+  const previewAsked = [];
   const pending = new Set();
   const ctx = { waitUntil: (p) => { pending.add(p); void p.finally(() => pending.delete(p)); } };
 
@@ -133,14 +149,22 @@ export async function serve() {
       const host = (req.headers.host ?? "").split(":")[0];
       const path = new URL(req.url, EDITOR).pathname;
       if (host === "preview.localhost") {
-        // The preview's origin serves its own files and says what it is: nothing of the editor.
-        if (path.startsWith("/vm/")) return await send(res, await (await worker("preview")).previewFiles(toRequest(req, PREVIEW), env));
-        if (path === "/linux/preview.json") return await send(res, (await worker("preview")).previewConfig(toRequest(req, PREVIEW), env));
+        // The preview's origin serves the demo's own files for it: nothing of the editor, and no file of the package.
+        // A page of the box is the worker's to answer: one that comes here found no worker.
+        const file = req.method === "GET" ? previewFiles[path] : null;
+        previewAsked.push({ path, status: file ? 200 : 404 });
+        if (!file) {
+          res.writeHead(404, { "content-type": "text/plain", "cache-control": "no-store" });
+          return void res.end("Not found");
+        }
+        res.writeHead(200, { "content-type": file.type, "cache-control": "no-cache", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer", ...file.more });
+        return void res.end(file.body);
+      }
+      // Nothing of the preview is on the editor's origin: its worker cannot be registered here.
+      if (path.startsWith("/vm/") || path.startsWith(names.OWN)) {
         res.writeHead(404, { "content-type": "text/plain" });
         return void res.end("Not found");
       }
-      if (path.startsWith("/vm/")) return await send(res, await (await worker("preview")).previewFiles(toRequest(req, EDITOR), env)); // refused here
-      if (path === "/linux/preview.json") return await send(res, (await worker("preview")).previewConfig(toRequest(req, EDITOR), env));
       if (host === "files.localhost") {
         // The proxy's site serves the proxy and nothing else.
         if (path.startsWith("/linux/image/") || path.startsWith("/linux/deb/")) {
@@ -153,7 +177,7 @@ export async function serve() {
       }
       if (path === "/demo/config.json") {
         res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
-        return void res.end(JSON.stringify({ proxy: FILES }));
+        return void res.end(JSON.stringify({ proxy: FILES, preview: { origin: PREVIEW, bridge: names.BRIDGE } }));
       }
       if (POLICY === "strict") res.setHeader("Content-Security-Policy", header);
       res.setHeader("X-Content-Type-Options", "nosniff");
@@ -168,7 +192,7 @@ export async function serve() {
     }
   });
   await new Promise((r) => server.listen(PORT, "127.0.0.1", r));
-  return { url: `${EDITOR}/demo/`, preview: PREVIEW, files: FILES, editor: EDITOR, asked, policy: POLICY === "strict" ? header : null, close: async () => { server.closeAllConnections?.(); await new Promise((r) => server.close(r)); await vite.close(); } };
+  return { url: `${EDITOR}/demo/`, preview: PREVIEW, files: FILES, editor: EDITOR, asked, previewAsked, names, policy: POLICY === "strict" ? header : null, close: async () => { server.closeAllConnections?.(); await new Promise((r) => server.close(r)); await vite.close(); } };
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

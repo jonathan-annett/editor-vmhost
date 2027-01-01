@@ -98,11 +98,16 @@ They were learnt in the editor this came from. Do not weaken one without the own
   the Vite the lock file names: after an upgrade of it, run this again.
 - The kernel tests need Node 24.20 or later and are skipped below it.
 - `npm run check`: boots Linux in the demo page (`demo/`) in headless Chrome and uses it:
-  the folder, `vmhost`, the preview, suspend and resume, a stop and a second boot. The demo
+  the folder, `vmhost`, the preview and a WebSocket of a page in it, suspend and resume, a
+  stop and a second boot. The demo
   is served by a plain server that calls the package's handlers itself (no Cloudflare
   Worker), keeps the proxy on a site of its own (so every check proves the proxy across
   origins), has its own small interface (no panel of the package's), and sends a strict
-  content policy with exactly the additions of `src/page-needs.ts`. It fails if the
+  content policy with exactly the additions of `src/page-needs.ts`. **Its preview has a
+  service worker and a page of the demo's own** (`demo/preview/`), made from the parts in
+  `src/preview/`, and no file of `static/vm/` is served there: so every check proves the
+  preview for an editor that cannot use those files. The files themselves are proven in
+  Chrome by `npm run check:ws`. It fails if the
   browser refuses anything, so a change that needs more of the page is caught here. It
   needs Chrome (`CHROME=/path`), and the network for the Debian image the first time
   (kept in `.demo-cache/`).
@@ -146,5 +151,6 @@ it is not in the surface.
 
 ## Not here yet
 
-The preview as parts for an editor with its own service worker, and in the demo's check: WebSockets in the preview,
-pictures of the preview, and working with no network.
+The preview's parts among the package's imports (`exports` in `package.json`: the demo takes
+them from the source), and in the demo's check: pictures of the preview, and working with
+no network.
