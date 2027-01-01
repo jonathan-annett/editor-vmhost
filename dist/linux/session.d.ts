@@ -163,10 +163,24 @@ export interface LinuxSession {
      * that element whenever its size changes, and is the active one when it is typed into. Another of the tabs
      * is shown in its place, if there is one. A terminal that is out already is moved. When Linux stops or is
      * suspended it is removed like any other: after a resume every terminal is among the tabs again.
+     *
+     * `into` may be in another window of the same site, one the editor opened. A terminal cannot follow into
+     * another window's page, so one is made anew there for the same shell and filled with what was written to
+     * the first (the last of it, within a bound): what was selected, and what scrolled out of that bound, is
+     * not kept. That page needs the terminal's styles: the editor copies its style sheets there. When such a
+     * window is closed its page is gone with all that is in it, so the editor docks the terminal before that
+     * (at that window's `pagehide`), or moves it elsewhere.
      */
     undockTerminal(id: number, into: HTMLElement): void;
     /** Puts a terminal that was taken out back among the tabs, and selects it. */
     dockTerminal(id: number): void;
+    /**
+     * Makes `into` the place of the tabs, in place of the element Linux was started in: the terminals that
+     * are tabs are moved there, and a terminal opened later is made there. It may be in another window of the
+     * same site, as for `undockTerminal`, and with the same care when that window is closed: the editor moves
+     * the tabs back, or elsewhere, first. Terminals that are apart stay where they are.
+     */
+    moveTabs(into: HTMLElement): void;
     /** Ends the terminal's shell and removes it. The last one cannot be closed. */
     closeTerminal(id: number): void;
     /** What the terminal shows now, scrollback included (for tests). */
