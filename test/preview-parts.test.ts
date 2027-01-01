@@ -10,12 +10,13 @@ import { BRIDGE_PATH, checkLook, checkRequest, checkSocket, checkSocketUp, type 
 import { OWN_CACHE, OWN_FILES, previewWorker, type WorkerClient, type WorkerScope } from "../src/preview/service-worker";
 
 // The preview origin's own scripts as modules: the service worker's, the
-// bridge page's and the page's. The files in static/vm/ are still the ones
-// served; these are the same logic, where it can be tested.
+// bridge page's and the page's. The files in static/vm/ are the ones
+// served, and are made from these modules (scripts/preview-files.mjs;
+// test/preview-files.test.ts holds that they are).
 //
-// Until those files are made from these modules there are two copies. So
-// what is asked here of a whole script is asked twice: of the module, and
+// What is asked here of a whole script is asked twice: of the module, and
 // of the file as it is served, run with the same stand-ins for its globals.
+// The second is the check that what was made is the module.
 
 const enc = (text: string) => new TextEncoder().encode(text);
 const dec = (parts: Uint8Array[]) => new TextDecoder().decode(Buffer.concat(parts));
@@ -88,14 +89,6 @@ describe("the script is put into a page as it streams by", () => {
   it("keeps every byte of the page, however it is cut", () => {
     const page = "<!doctype html><html><head><meta charset=utf-8><title>caf\u00e9 \u2603</title></head><body>\u00fc</body></html>";
     for (const size of [1, 2, 3, 7, 16, 1000]) expect(through(scriptInjector(TAG), pieces(page, size)), `in pieces of ${size}`).toBe(page.replace("<head>", `<head>${S}`));
-  });
-  it("does the same as the file that is served", () => {
-    // Until the files are made from these modules there are two copies: this holds them together.
-    const source = /\nfunction scriptInjector\(\) \{\n[\s\S]*?\n\}\n/.exec(staticFile("__sw.js"))?.[0];
-    expect(source, "scriptInjector in static/vm/__sw.js").toBeTruthy();
-    const served = new Function("WS_SCRIPT", "LOOK", `${source}\nreturn scriptInjector;`)(TAG, LOOK) as () => ReturnType<typeof scriptInjector>;
-    const pages = ["", "<p>x", "<!doctype html><p>", "<html><head></head>", "<!doctype html>\n<html lang=en>\n<head>\n<title>t</title>", `<!doctype html>${"y".repeat(5000)}<head>`, `${"z".repeat(4090)}<head><html>`, "<header><head a=b>"];
-    for (const page of pages) for (const size of [1, 5, 64, 4096, 10000]) expect(through(scriptInjector(TAG), pieces(page, size)), `${page.slice(0, 30)} in pieces of ${size}`).toBe(through(served(), pieces(page, size)));
   });
   it("is for pages only", () => {
     for (const type of ["text/html", " Text/HTML; charset=utf-8", "application/xhtml+xml"]) expect(isPage(type), type).toBe(true);

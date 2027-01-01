@@ -2,7 +2,7 @@
 
 A page of a server in the machine is shown on the preview's origin. A WebSocket never
 reaches a service worker, so the preview's service worker puts a script at the top of every
-such page (`static/vm/__ws.js`; the same as a module in `src/preview/page.ts`). The script
+such page (`static/vm/__ws.js`, which is made from the module `src/preview/page.ts`). The script
 replaces the page's `WebSocket` with one that hands the connection to the editor over a
 `MessagePort`, and the editor speaks real WebSocket to `localhost:<port>` inside the
 machine (`host.ts`, `websocket.ts`).
@@ -18,7 +18,7 @@ passes at every release (`npm run release` refuses otherwise).
 ## What is tested, in three layers
 
 **1. The script by itself** (`test/preview-ws-shim.test.ts`, in `npm test`). Both forms of
-the script, the module and the file as it is served, with the editor's end of each
+the script, the module and the file made from it as it is served, with the editor's end of each
 socket's port played by hand. How an address is taken (against the page's own, `http` for
 `ws`, which are the box's and which are left to the browser's own, and what is refused: no
 address, one with a fragment); what is asked of the editor, and that the editor takes it

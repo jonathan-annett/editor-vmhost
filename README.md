@@ -22,7 +22,7 @@ It is **not finished and not released**. Nothing here is a promise of an interfa
 | `editor-vmhost/preview/*` | Showing a server in the machine from another origin: wire format, the editor's side, a WebSocket client, pictures | no |
 | `editor-vmhost/vmhost/*` | The `vmhost` command: wire format, the editor's side, the command itself | no |
 | `editor-vmhost/worker/*` | Fetch handlers for a Cloudflare Worker: the proxy for the image and Debian's archive, the preview origin's files | no |
-| `editor-vmhost/static/vm/*` | The preview origin's own files | |
+| `editor-vmhost/static/vm/*` | The preview origin's own files, made from the modules in `src/preview/` | |
 | `editor-vmhost/notes/*` | Notes for an AI agent working inside the machine, for the editor to install | |
 
 Only `session` imports the kernel and the terminal, so an editor can take everything else

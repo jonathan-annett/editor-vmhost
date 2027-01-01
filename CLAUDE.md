@@ -89,6 +89,13 @@ They were learnt in the editor this came from. Do not weaken one without the own
 - `npm run typecheck`, `npm test`, `npm run build` (to `dist/`, which is not committed on `main`).
 - `npm run surface`: writes the surface as the code has it into `SURFACE.json`, leaving
   the owner's approval as it was.
+- `npm run preview-files`: makes the preview origin's four files in `static/vm/` from the
+  modules in `src/preview/` (`scripts/preview-files.mjs`; what each is made from is in
+  `scripts/preview-files/`). **A file there is never changed by hand**: change the module,
+  run this, and commit both. `test/preview-files.test.ts` fails when the files are not what
+  the modules make, and everything asked of a module in `test/preview-parts.test.ts` and
+  in the proof of the page's WebSocket is asked of its file too. They are put together by
+  the Vite the lock file names: after an upgrade of it, run this again.
 - The kernel tests need Node 24.20 or later and are skipped below it.
 - `npm run check`: boots Linux in the demo page (`demo/`) in headless Chrome and uses it:
   the folder, `vmhost`, the preview, suspend and resume, a stop and a second boot. The demo
