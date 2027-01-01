@@ -143,6 +143,61 @@ try {
     assert.equal((await guest("cat ~/kept.txt /work/made.txt")).out, "before\nmade");
   });
 
+  await step("with several terminals, each shows its text as it was written when it is selected after a resume", async () => {
+    // How far apart the letters of the terminal that is shown stand, in cells: 1 is as written. Letters drawn
+    // while their terminal was hidden are given a cell more each, and stand at nearly 2.
+    const spread = () => page.evaluate(() => {
+      const shown = [...document.querySelectorAll("#terminal .linux-tab-term")].filter((h) => !h.hidden);
+      if (shown.length !== 1) throw new Error(`${shown.length} terminals are shown`);
+      const rows = shown[0].querySelector(".xterm-rows");
+      const probe = Object.assign(document.createElement("span"), { textContent: "W".repeat(20) });
+      probe.style.cssText = "position:absolute;visibility:hidden;letter-spacing:0;white-space:pre";
+      rows.append(probe);
+      const cell = probe.getBoundingClientRect().width / 20;
+      probe.remove();
+      let worst = 0;
+      let lines = 0;
+      for (const row of rows.children) {
+        if (row.textContent.trimEnd().length < 8) continue;
+        lines++;
+        const range = document.createRange();
+        range.selectNodeContents(row);
+        worst = Math.max(worst, range.getBoundingClientRect().width / row.textContent.length / cell);
+      }
+      return { lines, worst };
+    });
+    const terminals = () => page.evaluate(() => window.__demo.session().terminals());
+    const list = async (what, mark) => {
+      await page.evaluate((line) => window.__demo.session().type(line), `clear; ls -l ${what} | head -12; echo ${mark}\n`);
+      await page.waitForFunction((m) => new RegExp(`^${m}$`, "m").test(window.__demo.session().screen()) && /⇒\s*$/.test(window.__demo.session().screen()), { timeout: 20_000 }, mark);
+    };
+    await list("/etc", "listed-one");
+    for (const [what, mark] of [["/usr", "listed-two"], ["/", "listed-three"]]) {
+      await page.evaluate(() => window.__demo.session().addTerminal());
+      await prompt();
+      await list(what, mark);
+    }
+    const before = await terminals();
+    assert.deepEqual(before.map((t) => t.active), [false, false, true]);
+    assert.ok((await spread()).worst < 1.2, "the letters stand apart before anything was suspended");
+    await page.evaluate(() => window.__demo.suspend());
+    await page.evaluate(() => window.__demo.start());
+    await page.waitForFunction(() => window.__demo.session()?.resumed === true && /⇒\s*$/.test(window.__demo.session().screen()), { timeout: 90_000 });
+    assert.deepEqual(await terminals(), before, "the terminals are not as they were");
+    // The one that was active, then each of the others, which were shown for a moment and hidden again as they were taken over.
+    for (const t of [before[2], before[0], before[1], before[2]]) {
+      await page.evaluate((id) => window.__demo.session().selectTerminal(id), t.id);
+      await sleep(400);
+      assert.match(await page.evaluate(() => window.__demo.session().screen()), new RegExp(`^listed-${["one", "two", "three"][before.indexOf(t)]}$`, "m"));
+      const seen = await spread();
+      assert.ok(seen.lines >= 8, `terminal ${t.id} shows ${seen.lines} lines`);
+      assert.ok(seen.worst < 1.2, `the letters of terminal ${t.id} stand ${seen.worst.toFixed(2)} cells apart`);
+    }
+    for (const t of before.slice(1)) await page.evaluate((id) => window.__demo.session().closeTerminal(id), t.id);
+    assert.equal((await terminals()).length, 1);
+    await prompt();
+  });
+
   await step("it is stopped with its disk written out, and boots again with what was installed", async () => {
     await guest("echo on-the-disk > ~/disk.txt");
     await page.evaluate(() => window.__demo.stop());
