@@ -201,6 +201,9 @@ export interface LinuxSessionOptions {
   label?: string;
 }
 
+/** The machine's own disk among the kernel's disks (the system image is not one of them). */
+const DATA_DISK = 0;
+
 export interface LinuxSession {
   readonly system: LinuxSystem;
   /** Why it is the base system and not Debian, when it is. */
@@ -245,6 +248,14 @@ export interface LinuxSession {
   focus(): void;
   /** Writes the guest's buffered files and metadata to the folder now. */
   flush(): Promise<void>;
+  /**
+   * The machine's disk as it is now: everything it wrote over its system image, as the kernel's sparse image
+   * in parts (not compressed; Blobs, so that a large one stays out of memory). The machine writes out what
+   * it holds first and goes on running. It is the whole disk: the user's home with whatever is in it, keys
+   * and histories included, so an editor that gives it out says so, and can protect it (disk-file.ts).
+   * Rejects if the machine keeps no disk.
+   */
+  exportDisk(): Promise<{ size: number; blocks: number; parts: BlobPart[] }>;
   /** Flushes, stops the kernel and removes the terminal. */
   stop(): Promise<void>;
   /**
@@ -314,7 +325,7 @@ function debianOptions(relay: string | null, proxy: string): CreateKernelOptions
     distro: new URL(DEBIAN_IMAGE_PATH, proxy).href,
     memoryMiB: MEMORY_MIB.debian,
     // The origin private file system only opens in a worker. Optional: if it cannot be had, boot without (vm.skippedDisks).
-    disks: [{ kind: "data", template: "bundled", backend: "opfs", optional: true }],
+    disks: [{ kind: "data", template: "bundled", backend: "opfs", optional: true }], // DATA_DISK is its place here
     // The routed hosts are answered by fetch(); the rest goes to the relay, or nowhere without one.
     net: {
       kind: "net",
@@ -876,6 +887,12 @@ export async function startLinux(el: HTMLElement, dir: FileSystemDirectoryHandle
       },
       focus: () => active?.term.focus(),
       flush: () => mounted.flush(),
+      exportDisk: async () => {
+        if (!disk.kept) throw new Error(`This machine keeps no disk: ${disk.why}.`);
+        // What the machine has not written yet is not on its disk: it is asked to write it, as before a stop.
+        await kernel.sync();
+        return kernel.exportDisk(DATA_DISK);
+      },
       stop,
       // The shell's own title is "user@host: directory": the directory is the part that tells tabs apart.
       terminals: () => tabs.map((t, n) => ({ id: t.id, title: `${n + 1}: ${t.title.replace(/^\S+@\S+:\s*/, "") || "shell"}`, active: t === active, apart: t.apart, shown: t.apart || t === docked })),

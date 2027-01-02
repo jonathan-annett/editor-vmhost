@@ -41,6 +41,14 @@
       "types": "./dist/linux/release.d.ts",
       "default": "./dist/linux/release.js"
     },
+    "./disk-file": {
+      "types": "./dist/linux/disk-file.d.ts",
+      "default": "./dist/linux/disk-file.js"
+    },
+    "./disk-worker": {
+      "types": "./dist/linux/disk-worker.d.ts",
+      "default": "./dist/linux/disk-worker.js"
+    },
     "./clipboard": {
       "types": "./dist/linux/clipboard.d.ts",
       "default": "./dist/linux/clipboard.js"
