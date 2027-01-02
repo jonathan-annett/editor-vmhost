@@ -13,6 +13,8 @@ const ENGINE = [
   "src/linux/session.ts",
   "src/linux/suspend.ts",
   "src/linux/release.ts",
+  "src/linux/disk-file.ts",
+  "src/linux/disk-worker.ts",
   "src/linux/clipboard.ts",
   "src/preview/protocol.ts",
   "src/preview/host.ts",
@@ -34,6 +36,11 @@ const ENGINE = [
 
 /** The only file that may load the kernel and the terminal. */
 const HEAVY = "src/linux/session.ts";
+/**
+ * The body of a worker that replaces the machine's disk: it loads the kernel (for the disk's format), and not
+ * the terminal. It is not part of the page: no file of the engine imports it, not even for its types.
+ */
+const DISK_WORKER = "src/linux/disk-worker.ts";
 
 const root = join(import.meta.dirname, "..");
 const read = (file: string) => readFileSync(join(root, file), "utf8");
@@ -103,6 +110,12 @@ describe("the package keeps to itself", () => {
     for (const file of ENGINE) {
       if (file === HEAVY) continue;
       for (const { from, typeOnly } of imports(file)) {
+        // Nothing reaches the worker's body: it is only ever started as a worker, by an editor.
+        if (from.startsWith(".")) expect(resolved(file, from), `${file} imports the disk's worker`).not.toBe(DISK_WORKER);
+        if (file === DISK_WORKER) {
+          expect(/^unkernel(\/|$)/.test(from), `the disk's worker loads ${from}`).toBe(true);
+          continue;
+        }
         // Types are gone when built: the folder layer names the kernel's, and loads nothing of it.
         if (/^(unkernel|@xterm)(\/|$)/.test(from)) expect(typeOnly, `${file} loads ${from}`).toBe(true);
         // And none reaches the heavy file itself, but for its types.
@@ -110,6 +123,7 @@ describe("the package keeps to itself", () => {
       }
     }
     expect(imports(HEAVY).some((i) => /^unkernel(\/|$)/.test(i.from) && !i.typeOnly)).toBe(true);
+    expect(imports(HEAVY).some((i) => i.from.startsWith(".") && resolved(HEAVY, i.from) === DISK_WORKER)).toBe(false);
   });
 
   it("writes into the guest only files that cannot end early", async () => {

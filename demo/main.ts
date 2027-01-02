@@ -6,6 +6,8 @@ import type { FolderChange } from "../src/fs/unix-folder";
 import { isHiddenName } from "../src/fs/hidden-names";
 import type { LinuxSession } from "../src/linux/session";
 import { suspendStore, type KeyValueStore } from "../src/linux/suspend";
+import { DiskFileError, readDiskFile, wholeBody, whyNotHere, writeDiskFile } from "../src/linux/disk-file";
+import { DISK_FITS } from "../src/linux/release";
 import { PreviewHost } from "../src/preview/host";
 import { VMHOST_PORT, type VmHostActions } from "../src/vmhost/protocol";
 import { serveVmHost } from "../src/vmhost/server";
@@ -41,6 +43,7 @@ const store: KeyValueStore = (() => {
     del: async (key) => void (await run("readwrite", (s) => s.delete(key))),
   };
 })();
+let diskFile: Uint8Array<ArrayBuffer> | null = null;
 const suspended = suspendStore({ store, key: "suspended", dir: "demo-suspended" });
 
 let folder: FileSystemDirectoryHandle | null = null;
@@ -210,6 +213,37 @@ void list();
 Object.assign(window, {
   __demo: {
     start, stop, suspend, list, showPreview,
+    // The machine's disk as a file (kept in the page, for the check), protected with a passphrase or not.
+    exportDisk: async (passphrase?: string) => {
+      const disk = await session!.exportDisk();
+      const file = await writeDiskFile({ fits: DISK_FITS, size: disk.size, blocks: disk.blocks, note: "the demo's" }, new Blob(disk.parts).stream().pipeThrough(new CompressionStream("gzip")), passphrase);
+      diskFile = new Uint8Array(await new Response(file).arrayBuffer());
+      return { bytes: diskFile.length, blocks: disk.blocks, size: disk.size };
+    },
+    diskFile: () => diskFile,
+    setDiskFile: (bytes: Uint8Array<ArrayBuffer>): void => void (diskFile = bytes),
+    // The machine's disk replaced with that file's, with Linux stopped; what went wrong is told by its kind.
+    importDisk: async (passphrase?: string, here: { kernel: string; system: string } = DISK_FITS) => {
+      await stop();
+      try {
+        const opened = await readDiskFile(new Blob([diskFile!]).stream());
+        const why = whyNotHere(opened.info, here);
+        if (why) {
+          opened.cancel();
+          return { refused: why };
+        }
+        const image = await wholeBody(await opened.body(passphrase));
+        // The disk's worker is the package's, started by the page: same origin, a module.
+        const worker = new Worker(new URL("../src/linux/disk-worker.ts", import.meta.url), { type: "module" });
+        try {
+          return { replaced: await suspended.replaceDisk(worker, image, opened.info.size) };
+        } finally {
+          worker.terminate();
+        }
+      } catch (err) {
+        return { failed: err instanceof DiskFileError ? err.problem : (err as Error).message, touched: (err as { touched?: boolean }).touched ?? false };
+      }
+    },
     // A terminal out of the tabs, in a box of the page's own, and back among them.
     undock: (id: number) => session?.undockTerminal(id, $("apart")),
     dock: (id: number) => {

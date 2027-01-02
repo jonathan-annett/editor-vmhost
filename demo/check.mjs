@@ -451,6 +451,59 @@ try {
     assert.deepEqual(errors.slice(errors0), []);
   });
 
+  await step("the machine's disk is taken out as a file, protected with a passphrase, and put back: what was there then is there again, and a file that is wrong leaves the disk alone", async () => {
+    const demo = (fn, ...args) => page.evaluate(fn, ...args);
+    const boot = async () => {
+      await demo(() => window.__demo.start());
+      await prompt();
+    };
+    await guest("echo as-it-was > ~/state.txt; echo a-secret-key-0451 > ~/key.txt");
+    const out = await demo(() => window.__demo.exportDisk("correct horse"));
+    assert.equal(out.size, 4 * 2 ** 30);
+    assert.ok(out.blocks > 100 && out.bytes > 100_000 && out.bytes < 200 * 2 ** 20, JSON.stringify(out));
+    // It is the whole home, keys included: with a passphrase, nothing of it can be read in the file.
+    assert.equal(await demo(() => new TextDecoder("latin1").decode(window.__demo.diskFile()).includes("a-secret-key-0451")), false);
+    assert.equal(await demo(() => new TextDecoder("latin1").decode(window.__demo.diskFile().subarray(0, 19))), "editor-vmhost-disk\n");
+    // The machine goes on, and changes.
+    await guest("rm ~/state.txt; echo later > ~/later.txt");
+    const changed = async () => assert.equal((await guest("ls ~/state.txt ~/later.txt 2>&1 | tr '\\n' ' '")).out, "ls: cannot access '/home/demo/state.txt': No such file or directory /home/demo/later.txt", "the disk was touched");
+
+    // The wrong passphrase, none, a file of another kernel, a file with a byte changed, and a file cut short:
+    // each is refused, and the disk is as it was.
+    assert.deepEqual(await demo(() => window.__demo.importDisk("wrong horse")), { failed: "wrong-passphrase", touched: false });
+    assert.deepEqual(await demo(() => window.__demo.importDisk()), { failed: "needs-passphrase", touched: false });
+    assert.match((await demo(() => window.__demo.importDisk("correct horse", { kernel: "v0.0.0-other", system: "debian" }))).refused, /^It was made with another release of the kernel/);
+    // (The file stays in the page: it is too large to pass to and fro.)
+    await demo(() => { window.__whole = window.__demo.diskFile().slice(); const b = window.__whole.slice(); b[b.length - 40] ^= 1; window.__demo.setDiskFile(b); });
+    assert.deepEqual(await demo(() => window.__demo.importDisk("correct horse")), { failed: "damaged", touched: false });
+    await demo(() => window.__demo.setDiskFile(window.__whole.slice(0, window.__whole.length - 5000)));
+    assert.deepEqual(await demo(() => window.__demo.importDisk("correct horse")), { failed: "damaged", touched: false });
+    await boot();
+    await changed();
+
+    // Suspended, and then the file put back: the machine is as it was when the file was made, and it boots
+    // (what was suspended was of the disk that went, and is not resumed).
+    await demo(() => window.__demo.suspend());
+    await demo(() => window.__demo.setDiskFile(window.__whole.slice()));
+    const back = await demo(() => window.__demo.importDisk("correct horse"));
+    assert.deepEqual(back, { replaced: { size: out.size, blocks: out.blocks } });
+    await boot();
+    assert.equal(await demo(() => window.__demo.session().resumed), false);
+    assert.equal((await guest("cat ~/state.txt ~/key.txt; ls ~/later.txt 2>&1; dmesg | grep -ci 'ext4.*error'")).out, "as-it-was\na-secret-key-0451\nls: cannot access '/home/demo/later.txt': No such file or directory\n0");
+
+    // Without a passphrase: the same way round, and a file that is cut is refused by what gzip ends with.
+    await guest("echo second > ~/state.txt");
+    const plain = await demo(() => window.__demo.exportDisk());
+    await guest("echo third > ~/state.txt");
+    await demo(() => { window.__open = window.__demo.diskFile().slice(); window.__demo.setDiskFile(window.__open.slice(0, window.__open.length - 2000)); });
+    const cut = await demo(() => window.__demo.importDisk());
+    assert.deepEqual([cut.failed, cut.touched], ["the image is damaged or was cut off", false]);
+    await demo(() => window.__demo.setDiskFile(window.__open.slice()));
+    assert.deepEqual(await demo(() => window.__demo.importDisk()), { replaced: { size: plain.size, blocks: plain.blocks } });
+    await boot();
+    assert.equal((await guest("cat ~/state.txt")).out, "second");
+  });
+
   await step("it is stopped with its disk written out, and boots again with what was installed", async () => {
     await guest("echo on-the-disk > ~/disk.txt");
     await page.evaluate(() => window.__demo.stop());

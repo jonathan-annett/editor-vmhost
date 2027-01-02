@@ -17,7 +17,9 @@ It is **not finished and not released**. Nothing here is a promise of an interfa
 | `editor-vmhost/hidden-names` | The names the folder layer writes into a user's folder, for an editor to hide | no |
 | `editor-vmhost/folder` | A folder (File System Access handle) as a Unix file system for the kernel | no (types only) |
 | `editor-vmhost/session` | Boots Linux with a folder mounted, terminals, suspend and resume | **yes** |
-| `editor-vmhost/suspend` | Where a suspended machine is kept, and resetting the machine's disk | no |
+| `editor-vmhost/suspend` | Where a suspended machine is kept; resetting the machine's disk, and replacing it with a disk's file | no |
+| `editor-vmhost/disk-file` | A machine's disk as one file, to keep or to take to another browser, optionally protected with a passphrase | no |
+| `editor-vmhost/disk-worker` | The body of the worker that replaces the disk (an editor starts it; the page does not import it) | **yes** |
 | `editor-vmhost/release`, `/clipboard` | The image's release and routes; the clipboard rules | no |
 | `editor-vmhost/preview/*` | Showing a server in the machine from another origin: wire format, the editor's side, a WebSocket client, pictures | no |
 | `editor-vmhost/vmhost/*` | The `vmhost` command: wire format, the editor's side, the command itself | no |
