@@ -35,14 +35,15 @@ import { unixFolder, type FolderChange, type UnixFolder } from "../fs/unix-folde
 import { clipboardKey, osc52Text, PBCOPY_PATH, PBCOPY_SCRIPT } from "./clipboard.js";
 import { VMHOST_PATH, vmhostScript } from "../vmhost/guest.js";
 import type { VmHostListener } from "../vmhost/server.js";
-import { DEBIAN_IMAGE_PATH, DEBIAN_ROUTES, UNKERNEL_RELEASE, proxySite } from "./release.js";
+import { DEBIAN_IMAGE_PATH, DEBIAN_ROUTES, MACHINE_DEFAULT, MAX_SUSPENDABLE_MEMORY_MIB, UNKERNEL_RELEASE, machineSize, proxySite, type MachineSize } from "./release.js";
 import type { SuspendStore, SuspendedInfo } from "./suspend.js";
 
 /**
  * Guest memory in MiB. The kernel never gives memory back while it runs, so
- * this is also the most the tab can lose to it.
+ * this is also the most the tab can lose to it. Debian's is the default: an
+ * editor may ask for another (LinuxSessionOptions.size, release.ts).
  */
-const MEMORY_MIB = { debian: 1024, base: 256 };
+const MEMORY_MIB = { debian: MACHINE_DEFAULT.memoryMiB, base: 256 };
 
 /** What booted: Debian, or the base system when Debian's image could not be had. */
 export type LinuxSystem = keyof typeof MEMORY_MIB;
@@ -188,6 +189,13 @@ export interface LinuxSessionOptions {
    * its own, which lists this page's origin. Left out: the page's own site.
    */
   proxy?: string;
+  /**
+   * How large the machine is (release.ts: `machineSize`, its defaults and limits). Left out: the default.
+   * The memory is what a boot has. A machine that is resumed has the memory it was suspended with, whatever
+   * is asked now: the next boot has the new. The disk is made this large, or grown to it at a boot, with
+   * what is on it kept, and never made smaller; a resume leaves it as it is.
+   */
+  size?: Partial<MachineSize>;
   /** The account the terminal runs as on Debian. */
   user: LinuxUser;
   /** Where this editor keeps a suspended machine. */
@@ -210,6 +218,13 @@ export interface LinuxSession {
   readonly fallback: string | null;
   /** Whether changes outside the folder are kept in this browser; if not, why. */
   readonly disk: { kept: true } | { kept: false; why: string };
+  /** The memory this machine runs with, in MiB: what was asked for at its boot, or what it was suspended with. */
+  readonly memoryMiB: number;
+  /**
+   * Whether it can be suspended: not with more memory than a browser passes in one piece
+   * (MAX_SUSPENDABLE_MEMORY_MIB in release.ts). `suspend()` of one that cannot rejects, with the machine running on.
+   */
+  readonly suspendable: boolean;
   /** The Wisp relay the guest's connections go through, if any. */
   readonly relay: string | null;
   /** The account the terminal runs as. */
@@ -317,15 +332,16 @@ type Boot = { vm: WorkerKernel; system: LinuxSystem; fallback: string | null };
 const log = (message: string) => console.debug(`${label}: ${message}`);
 
 /** What Debian boots with: its image, its disk and its network. */
-function debianOptions(relay: string | null, proxy: string): CreateKernelOptions & { worker: true } {
+function debianOptions(relay: string | null, proxy: string, memoryMiB: number, diskBytes: number | null): CreateKernelOptions & { worker: true } {
   return {
     worker: true,
     log,
     // The worker fetches the image itself, so it needs whole addresses.
     distro: new URL(DEBIAN_IMAGE_PATH, proxy).href,
-    memoryMiB: MEMORY_MIB.debian,
+    memoryMiB,
     // The origin private file system only opens in a worker. Optional: if it cannot be had, boot without (vm.skippedDisks).
-    disks: [{ kind: "data", template: "bundled", backend: "opfs", optional: true }], // DATA_DISK is its place here
+    // A size makes a new disk that large and grows a smaller one to it (never shrinks one); none leaves it as it is.
+    disks: [{ kind: "data", template: "bundled", backend: "opfs", optional: true, ...(diskBytes !== null && { size: diskBytes }) }], // DATA_DISK is its place here
     // The routed hosts are answered by fetch(); the rest goes to the relay, or nowhere without one.
     net: {
       kind: "net",
@@ -340,9 +356,9 @@ function debianOptions(relay: string | null, proxy: string): CreateKernelOptions
 const baseOptions = (): CreateKernelOptions & { worker: true } => ({ worker: true, log, memoryMiB: MEMORY_MIB.base });
 
 /** Debian with its disk and network, else the base system. */
-async function boot(relay: string | null, proxy: string): Promise<Boot> {
+async function boot(relay: string | null, proxy: string, size: MachineSize): Promise<Boot> {
   try {
-    return { vm: await createKernel(debianOptions(relay, proxy)), system: "debian", fallback: null };
+    return { vm: await createKernel(debianOptions(relay, proxy, size.memoryMiB, size.diskBytes)), system: "debian", fallback: null };
   } catch (err) {
     console.warn(`${label}: Debian could not be started, starting the base system`, err);
     return { vm: await createKernel(baseOptions()), system: "base", fallback: (err as Error).message };
@@ -355,7 +371,8 @@ async function boot(relay: string | null, proxy: string): Promise<Boot> {
  * anything is not as the snapshot needs it (the disk written since, for one).
  */
 async function resume(info: SuspendedInfo, bytes: Uint8Array, mountAt: string, folder: Fs, proxy: string): Promise<Boot> {
-  const options = info.system === "debian" ? debianOptions(info.relay, proxy) : baseOptions();
+  // With the memory it had (a snapshot is of that memory), and its disk as it is: it is grown only at a boot.
+  const options = info.system === "debian" ? debianOptions(info.relay, proxy, info.memoryMiB ?? MACHINE_DEFAULT.memoryMiB, null) : baseOptions();
   const vm = await createKernel({ ...options, restore: decodeSnapshot(bytes), mounts: { [mountAt]: folder } });
   return { vm, system: info.system, fallback: null };
 }
@@ -393,6 +410,7 @@ const MAC = /Mac|iPhone|iPad/.test(navigator.platform);
 /** Boots Linux, mounts `dir` and shows a shell in `el`. Rejects (after cleaning up) if any of that fails. */
 export async function startLinux(el: HTMLElement, dir: FileSystemDirectoryHandle, opts: LinuxSessionOptions): Promise<LinuxSession> {
   const account = checkedUser(opts.user);
+  const size = machineSize(opts.size);
   const proxy = proxySite(opts.proxy, location.href);
   label = opts.label ?? "linux";
   let vm: WorkerKernel | undefined;
@@ -703,9 +721,10 @@ export async function startLinux(el: HTMLElement, dir: FileSystemDirectoryHandle
     }
     await opts.suspended.drop();
     const relay = resumedFrom ? resumedFrom.relay : (opts.relay ?? null);
-    booted ??= await boot(relay, proxy);
+    booted ??= await boot(relay, proxy, size);
     const kernel = (vm = booted.vm);
     const { system, fallback } = booted;
+    const memoryMiB = system !== "debian" ? MEMORY_MIB.base : resumedFrom ? (resumedFrom.memoryMiB ?? MACHINE_DEFAULT.memoryMiB) : size.memoryMiB;
     const bootMs = Math.round(performance.now() - t0);
     const debian = system === "debian";
     const user = debian ? account.name : "root";
@@ -832,7 +851,7 @@ export async function startLinux(el: HTMLElement, dir: FileSystemDirectoryHandle
             const ttys = tabs.map((t) => byId.get(t.shell?.sessionId ?? "")).filter((t) => t !== undefined);
             if (!ttys.length) throw new Error("this system cannot keep its terminals over a suspend");
             const at = Math.max(0, tabs.filter((t) => byId.has(t.shell?.sessionId ?? "")).indexOf(active!));
-            await opts.suspended.save(encodeSnapshot(snap), { dir, release: UNKERNEL_RELEASE, system, relay: debian ? relay : null, at: Date.now(), ttys, active: at });
+            await opts.suspended.save(encodeSnapshot(snap), { dir, release: UNKERNEL_RELEASE, system, relay: debian ? relay : null, at: Date.now(), ttys, active: at, memoryMiB });
           },
         });
       } catch (err) {
@@ -923,6 +942,8 @@ export async function startLinux(el: HTMLElement, dir: FileSystemDirectoryHandle
       run,
       vm: kernel,
       folder: mounted,
+      memoryMiB,
+      suspendable: memoryMiB <= MAX_SUSPENDABLE_MEMORY_MIB,
     };
   } catch (err) {
     await stop().catch(() => {});

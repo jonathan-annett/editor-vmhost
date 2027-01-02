@@ -32,6 +32,8 @@ export interface SuspendedInfo {
     ttys: unknown[];
     /** Which of them was selected. */
     active: number;
+    /** The memory it had, in MiB: it is resumed with the same. Left out by an older release, which had the default. */
+    memoryMiB?: number;
 }
 export interface SuspendStore {
     /** Stores a suspended machine, in place of any other. Rejects if the browser has no room. */

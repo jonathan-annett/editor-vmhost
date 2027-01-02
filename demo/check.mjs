@@ -504,6 +504,79 @@ try {
     assert.equal((await guest("cat ~/state.txt")).out, "second");
   });
 
+  await step("a machine has the memory and the disk that were asked for: the disk is grown with what is on it kept and never made smaller, a resumed machine keeps the memory it had, and one with two gigabytes or more cannot be suspended and says so", async () => {
+    const demo = (fn, ...args) => page.evaluate(fn, ...args);
+    const boot = async (size) => {
+      await demo((s) => window.__demo.setSize(s), size);
+      await demo(() => window.__demo.start());
+      await prompt();
+    };
+    const sizes = async () => (await guest("free -m | awk '/^Mem:/{print $2}'; df -BM --output=size /data | tail -1 | tr -dc 0-9")).out.split("\n").map(Number);
+    // As it is: the default, a gigabyte and four.
+    let [memory, disk] = await sizes();
+    assert.ok(memory > 900 && memory <= 1024 && disk > 3800 && disk <= 4096, `default: ${memory} MiB, ${disk} MiB of disk`);
+    assert.equal(await demo(() => window.__demo.session().memoryMiB), 1024);
+    await guest("echo before-it-grew > ~/grown.txt");
+    await demo(() => window.__demo.stop());
+
+    // Twice the memory and twice the disk: the next boot has both, and what was on the disk is there.
+    await boot({ memoryMiB: 1536, diskBytes: 8 * 2 ** 30 });
+    [memory, disk] = await sizes();
+    assert.ok(memory > 1400 && memory <= 1536 && disk > 7700 && disk <= 8192, `asked for 1536 and 8 GiB: ${memory} MiB, ${disk} MiB of disk`);
+    assert.equal(await demo(() => window.__demo.session().memoryMiB), 1536);
+    assert.equal((await guest("cat ~/grown.txt; dmesg | grep -ci 'ext4.*error'")).out, "before-it-grew\n0");
+
+    // Suspended, and resumed with less asked for: it goes on with the memory it had, since that is what was saved.
+    await demo(() => window.__demo.suspend());
+    await demo((s) => window.__demo.setSize(s), { memoryMiB: 512 });
+    await demo(() => window.__demo.start());
+    await page.waitForFunction(() => window.__demo.session()?.resumed === true && /⇒\s*$/.test(window.__demo.session().screen()), { timeout: 90_000 });
+    [memory, disk] = await sizes();
+    assert.ok(memory > 1400 && disk > 7700, `resumed: ${memory} MiB, ${disk} MiB of disk`);
+    assert.equal(await demo(() => window.__demo.session().memoryMiB), 1536);
+    await demo(() => window.__demo.stop());
+
+    // Booted with less: the memory is the new, and the disk is not made smaller.
+    await boot({ memoryMiB: 512 });
+    [memory, disk] = await sizes();
+    assert.ok(memory > 400 && memory <= 512 && disk > 7700, `asked for 512 and the default disk: ${memory} MiB, ${disk} MiB of disk`);
+    assert.equal((await guest("cat ~/grown.txt")).out, "before-it-grew");
+    await demo(() => window.__demo.stop());
+
+    // The most memory that can still be suspended: with half of it full of what is not zeros, it is suspended
+    // and resumed with that as it was.
+    await boot({ memoryMiB: 2040 });
+    assert.equal(await demo(() => window.__demo.session().suspendable), true);
+    const filled = (await guest("yes 0123456789abcdef | head -c 900M > /dev/shm/fill; md5sum /dev/shm/fill | cut -c1-12")).out;
+    await demo(() => window.__demo.suspend());
+    await demo(() => window.__demo.start());
+    await page.waitForFunction(() => window.__demo.session()?.resumed === true && /⇒\s*$/.test(window.__demo.session().screen()), { timeout: 120_000 });
+    assert.equal((await guest("md5sum /dev/shm/fill | cut -c1-12; rm /dev/shm/fill")).out, filled);
+    await demo(() => window.__demo.stop());
+
+    // With more it boots and runs, and says that it cannot be suspended: its memory is more than a browser
+    // passes from a worker to its page in one piece. Asked to all the same, it refuses and runs on.
+    await boot({ memoryMiB: 2048 });
+    assert.equal(await demo(() => window.__demo.session().suspendable), false);
+    assert.match(await demo(() => window.__demo.session().suspend().then(() => "suspended", (err) => err.message)), /snapshot: not committed/);
+    assert.equal((await guest("echo still-running")).out, "still-running");
+    await demo(() => window.__demo.stop());
+    // The most that may be asked for.
+    await boot({ memoryMiB: 4096 });
+    [memory] = await sizes();
+    assert.ok(memory > 3900 && memory <= 4096, `asked for 4096: ${memory} MiB`);
+    assert.equal(await demo(() => window.__demo.session().suspendable), false);
+    await demo(() => window.__demo.stop());
+
+    // What is not a size is refused before anything is started.
+    for (const bad of [{ memoryMiB: 100 }, { memoryMiB: 8192 }, { memoryMiB: 1024.5 }, { diskBytes: 2 ** 30 }, { diskBytes: 5 * 2 ** 30 + 1 }, { diskBytes: 128 * 2 ** 30 }]) {
+      await demo((s) => window.__demo.setSize(s), bad);
+      const said = await demo(() => window.__demo.start().then(() => "started", (err) => err.message));
+      assert.match(said, /^A machine's (memory|disk) is between /, JSON.stringify(bad));
+    }
+    await boot(undefined);
+  });
+
   await step("it is stopped with its disk written out, and boots again with what was installed", async () => {
     await guest("echo on-the-disk > ~/disk.txt");
     await page.evaluate(() => window.__demo.stop());

@@ -2,10 +2,12 @@ import "@xterm/xterm/css/xterm.css";
 import { type WorkerKernel } from "unkernel/web";
 import { type FolderChange, type UnixFolder } from "../fs/unix-folder.js";
 import type { VmHostListener } from "../vmhost/server.js";
+import { type MachineSize } from "./release.js";
 import type { SuspendStore } from "./suspend.js";
 /**
  * Guest memory in MiB. The kernel never gives memory back while it runs, so
- * this is also the most the tab can lose to it.
+ * this is also the most the tab can lose to it. Debian's is the default: an
+ * editor may ask for another (LinuxSessionOptions.size, release.ts).
  */
 declare const MEMORY_MIB: {
     debian: number;
@@ -74,6 +76,13 @@ export interface LinuxSessionOptions {
      * its own, which lists this page's origin. Left out: the page's own site.
      */
     proxy?: string;
+    /**
+     * How large the machine is (release.ts: `machineSize`, its defaults and limits). Left out: the default.
+     * The memory is what a boot has. A machine that is resumed has the memory it was suspended with, whatever
+     * is asked now: the next boot has the new. The disk is made this large, or grown to it at a boot, with
+     * what is on it kept, and never made smaller; a resume leaves it as it is.
+     */
+    size?: Partial<MachineSize>;
     /** The account the terminal runs as on Debian. */
     user: LinuxUser;
     /** Where this editor keeps a suspended machine. */
@@ -97,6 +106,13 @@ export interface LinuxSession {
         kept: false;
         why: string;
     };
+    /** The memory this machine runs with, in MiB: what was asked for at its boot, or what it was suspended with. */
+    readonly memoryMiB: number;
+    /**
+     * Whether it can be suspended: not with more memory than a browser passes in one piece
+     * (MAX_SUSPENDABLE_MEMORY_MIB in release.ts). `suspend()` of one that cannot rejects, with the machine running on.
+     */
+    readonly suspendable: boolean;
     /** The Wisp relay the guest's connections go through, if any. */
     readonly relay: string | null;
     /** The account the terminal runs as. */
