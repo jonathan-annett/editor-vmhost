@@ -71,6 +71,11 @@ They were learnt in the editor this came from. Do not weaken one without the own
   Opening a folder from someone else must not run its code.
 - **The machine is stopped, and suspended, only after its disk is written out.**
 - **A suspended machine is resumed once, in its own folder, and never after another boot.**
+  It is resumed with the memory it had, whatever is asked for now, and with its disk as it
+  is: a disk is grown only at a boot. **A machine with more memory than
+  `MAX_SUSPENDABLE_MEMORY_MIB` cannot be suspended** (a browser passes no piece of two
+  gigabytes between a worker and its page): it says so (`suspendable`), and an editor that
+  lets its user ask for more tells them that leaving the page ends such a machine.
 - **The terminal is the editor's named user's shell, never root's.**
 - **Hidden names are never shown to the machine's programs**, and an editor never lists
   or shares them.

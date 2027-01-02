@@ -38,6 +38,11 @@ that may use it and the hosts it may reach; an editor is only given its address.
 
 - A folder the user opened, as a `FileSystemDirectoryHandle` with write access.
 - An element for the terminal.
+- If it wants: how large the machine is (`size` of the session's options; `machineSize`,
+  `MACHINE_DEFAULT` and `MACHINE_LIMITS` in `editor-vmhost/release`). Memory from 512 MiB to
+  4 GiB, a gigabyte by default; the disk from 4 to 64 GiB, grown at a boot with what is on
+  it kept and never made smaller. **A machine with more than `MAX_SUSPENDABLE_MEMORY_MIB`
+  (2040) cannot be suspended**: an editor that offers more says so to its user.
 - Names: the account in the machine, where a suspended machine is kept. **An editor's
   names must never change once it has users**: a machine's disk has the account it was
   first booted with.
