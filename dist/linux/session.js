@@ -133,6 +133,8 @@ exit 0`;
 const STOP_SYNC_MS = 10_000;
 /** A shell that ends sooner than this after it started is not started again. */
 const SHELL_MIN_MS = 2000;
+/** The machine's own disk among the kernel's disks (the system image is not one of them). */
+const DATA_DISK = 0;
 /** What the SDK reports about its devices (the disk made or opened, hosts the network cannot reach): not errors. */
 const log = (message) => console.debug(`${label}: ${message}`);
 /** What Debian boots with: its image, its disk and its network. */
@@ -144,7 +146,7 @@ function debianOptions(relay, proxy) {
         distro: new URL(DEBIAN_IMAGE_PATH, proxy).href,
         memoryMiB: MEMORY_MIB.debian,
         // The origin private file system only opens in a worker. Optional: if it cannot be had, boot without (vm.skippedDisks).
-        disks: [{ kind: "data", template: "bundled", backend: "opfs", optional: true }],
+        disks: [{ kind: "data", template: "bundled", backend: "opfs", optional: true }], // DATA_DISK is its place here
         // The routed hosts are answered by fetch(); the rest goes to the relay, or nowhere without one.
         net: {
             kind: "net",
@@ -714,6 +716,13 @@ export async function startLinux(el, dir, opts) {
             },
             focus: () => active?.term.focus(),
             flush: () => mounted.flush(),
+            exportDisk: async () => {
+                if (!disk.kept)
+                    throw new Error(`This machine keeps no disk: ${disk.why}.`);
+                // What the machine has not written yet is not on its disk: it is asked to write it, as before a stop.
+                await kernel.sync();
+                return kernel.exportDisk(DATA_DISK);
+            },
             stop,
             // The shell's own title is "user@host: directory": the directory is the part that tells tabs apart.
             terminals: () => tabs.map((t, n) => ({ id: t.id, title: `${n + 1}: ${t.title.replace(/^\S+@\S+:\s*/, "") || "shell"}`, active: t === active, apart: t.apart, shown: t.apart || t === docked })),

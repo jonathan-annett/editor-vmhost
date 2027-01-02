@@ -49,6 +49,22 @@ export interface SuspendStore {
      * tries for a while. Rejects if they are still held then.
      */
     resetDisk(): Promise<void>;
+    /**
+     * Replaces the machine's disk with an image (the gzipped body of a disk's file, disk-file.ts, whose header
+     * gives `size`), and removes any suspended machine: it was of the disk that goes. Linux must be stopped.
+     * `worker` is a dedicated worker started from this package's `disk-worker`, which the caller ends after.
+     * The image is read whole and checked before the disk is touched: if it is refused (`touched` false on the
+     * error), the disk is as it was. Rejects with a DiskReplaceError.
+     */
+    replaceDisk(worker: Worker, image: ArrayBuffer, size: number): Promise<{
+        size: number;
+        blocks: number;
+    }>;
+}
+/** Why a disk was not replaced. `touched`: the disk that was there is no longer whole (the next boot makes a new one). */
+export declare class DiskReplaceError extends Error {
+    readonly touched: boolean;
+    constructor(message: string, touched: boolean);
 }
 /** The suspended machine of one editor, kept where it says. */
 export declare function suspendStore({ store, key, dir: dirName }: SuspendPlace): SuspendStore;

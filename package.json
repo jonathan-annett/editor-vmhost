@@ -1,6 +1,6 @@
 {
   "name": "editor-vmhost",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Linux in a browser editor: a folder mounted in a WebAssembly kernel, a preview of its servers, and a command by which its programs ask the editor for things.",
   "license": "MIT",
   "type": "module",
@@ -40,6 +40,14 @@
     "./release": {
       "types": "./dist/linux/release.d.ts",
       "default": "./dist/linux/release.js"
+    },
+    "./disk-file": {
+      "types": "./dist/linux/disk-file.d.ts",
+      "default": "./dist/linux/disk-file.js"
+    },
+    "./disk-worker": {
+      "types": "./dist/linux/disk-worker.d.ts",
+      "default": "./dist/linux/disk-worker.js"
     },
     "./clipboard": {
       "types": "./dist/linux/clipboard.d.ts",

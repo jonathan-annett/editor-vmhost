@@ -10,6 +10,14 @@
 // else has started Linux since: its disk must be as the snapshot left it.
 // So every boot and every resume removes it.
 const FILE = "suspended.kwsnap";
+/** Why a disk was not replaced. `touched`: the disk that was there is no longer whole (the next boot makes a new one). */
+export class DiskReplaceError extends Error {
+    touched;
+    constructor(message, touched) {
+        super(message);
+        this.touched = touched;
+    }
+}
 /** The suspended machine of one editor, kept where it says. */
 export function suspendStore({ store, key, dir: dirName }) {
     async function file(create) {
@@ -62,6 +70,18 @@ export function suspendStore({ store, key, dir: dirName }) {
             return bytes.length ? bytes : null;
         },
         drop,
+        async replaceDisk(worker, image, size) {
+            // First: whatever comes of this, a machine suspended over the old disk must never be resumed.
+            await drop();
+            const answer = await new Promise((resolve) => {
+                worker.addEventListener("message", (event) => resolve(event.data), { once: true });
+                worker.addEventListener("error", (event) => resolve({ ok: false, error: event.message || "the worker failed", touched: false }), { once: true });
+                worker.postMessage({ image, size }, [image]);
+            });
+            if (!answer.ok)
+                throw new DiskReplaceError(answer.error, answer.touched);
+            return { size: answer.size, blocks: answer.blocks };
+        },
         async resetDisk() {
             await drop();
             const root = await navigator.storage.getDirectory();

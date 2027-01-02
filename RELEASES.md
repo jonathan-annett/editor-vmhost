@@ -29,6 +29,8 @@ An editor takes a release that has the mark for what it uses.
 |---|---|---|---|---|
 | v0.1.0 | 2026-12-31 | (the first) | **not usable** | **not usable** |
 | v0.1.1 | 2026-12-31 | no (the first usable one) | running there since 2026-12-31; not yet marked proven | not yet |
+| v0.2.0 | 2027-01-01 | no: `SURFACE.json` is as at v0.1.1 (the messages of a page's socket gained three things, by additions only: #12) | taken by its test build since 2027-01-01; not yet marked proven | not yet |
+| v0.3.0 | 2027-01-01 | no: `SURFACE.json` is as at v0.1.1 (a terminal, or all the tabs, in another window of the browser: #19) | taken by its test build since 2027-01-01; not yet marked proven | not yet |
 
 **v0.1.0 cannot be installed. Do not pin it.** It was tagged on `main`, which has no built
 files, at a commit where `SURFACE.json` was not valid JSON. A tag is never moved, so it

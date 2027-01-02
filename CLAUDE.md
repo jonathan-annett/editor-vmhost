@@ -80,7 +80,16 @@ They were learnt in the editor this came from. Do not weaken one without the own
   `unix-folder.ts` work around a stale-read fault of that version: keep their tests
   passing when upgrading.
 - **Nothing is loaded or done on import.** Only `session.ts` imports the kernel and the
-  terminal (`test/boundary.test.ts`).
+  terminal (`test/boundary.test.ts`). `disk-worker.ts` imports the kernel too: it is the
+  body of a worker an editor starts to replace a disk, and no file of the page imports it.
+- **A machine's disk given out as a file holds everything in the user's home**, keys and
+  histories included: an editor that offers it says so, and can protect it with a
+  passphrase (`disk-file.ts`). **A disk's file is not trusted when it is read**: every
+  length in it is bounded, a header that is not exactly what is written is refused, the
+  work a passphrase costs is bounded, and a protected file is only given out whole and
+  unaltered. **A disk is replaced only by an image that was read whole and checked first**
+  (`disk-worker.ts`): a file that is cut, damaged, wrongly unlocked or of another kernel
+  leaves the disk that is there as it was. Replacing a disk removes any suspended machine.
 - **A release has no install scripts** (`prepare`, `postinstall`), and no dependency that
   has one.
 

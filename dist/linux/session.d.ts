@@ -139,6 +139,18 @@ export interface LinuxSession {
     focus(): void;
     /** Writes the guest's buffered files and metadata to the folder now. */
     flush(): Promise<void>;
+    /**
+     * The machine's disk as it is now: everything it wrote over its system image, as the kernel's sparse image
+     * in parts (not compressed; Blobs, so that a large one stays out of memory). The machine writes out what
+     * it holds first and goes on running. It is the whole disk: the user's home with whatever is in it, keys
+     * and histories included, so an editor that gives it out says so, and can protect it (disk-file.ts).
+     * Rejects if the machine keeps no disk.
+     */
+    exportDisk(): Promise<{
+        size: number;
+        blocks: number;
+        parts: BlobPart[];
+    }>;
     /** Flushes, stops the kernel and removes the terminal. */
     stop(): Promise<void>;
     /**
