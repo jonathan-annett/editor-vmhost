@@ -48,6 +48,8 @@ export interface SuspendedInfo {
   ttys: unknown[];
   /** Which of them was selected. */
   active: number;
+  /** The memory it had, in MiB: it is resumed with the same. Left out by an older release, which had the default. */
+  memoryMiB?: number;
 }
 
 export interface SuspendStore {

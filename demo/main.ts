@@ -44,6 +44,8 @@ const store: KeyValueStore = (() => {
   };
 })();
 let diskFile: Uint8Array<ArrayBuffer> | null = null;
+/** What the next start asks for (the check sets it). */
+let machineSizeAsked: { memoryMiB?: number; diskBytes?: number } | undefined;
 const suspended = suspendStore({ store, key: "suspended", dir: "demo-suspended" });
 
 let folder: FileSystemDirectoryHandle | null = null;
@@ -159,6 +161,7 @@ async function start(): Promise<void> {
     mountAt: MOUNT,
     user: USER,
     suspended,
+    size: machineSizeAsked,
     agentNotes: notes,
     label: "demo: linux",
     // The proxy is a site of its own here, as for an editor that has no server to put it on.
@@ -221,6 +224,7 @@ Object.assign(window, {
       return { bytes: diskFile.length, blocks: disk.blocks, size: disk.size };
     },
     diskFile: () => diskFile,
+    setSize: (size: typeof machineSizeAsked): void => void (machineSizeAsked = size),
     setDiskFile: (bytes: Uint8Array<ArrayBuffer>): void => void (diskFile = bytes),
     // The machine's disk replaced with that file's, with Linux stopped; what went wrong is told by its kind.
     importDisk: async (passphrase?: string, here: { kernel: string; system: string } = DISK_FITS) => {
